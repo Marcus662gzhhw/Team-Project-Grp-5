@@ -1,0 +1,9 @@
+Timestamp: 2026-06-15
+Status: resolved
+MacWiFi=Wireless@PSB
+SameNetworkWithRobot=validated-on-local-network
+RobotType=EDU
+SerialSuffix=30000181
+FirmwareOrSoftwareVersion=Edu-V1.4.4.888
+CompatibilityWithMinimum=confirmed-for-discovery
+Notes: Initial user-provided values were refined by discovery; the robot responds as `Edu_EAA007UBT30000181` on the local network.

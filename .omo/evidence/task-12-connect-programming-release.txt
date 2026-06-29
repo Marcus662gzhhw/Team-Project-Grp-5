@@ -1,0 +1,7 @@
+Task 12 evidence
+
+- Command run: `./.venv/bin/python alpha_mini_connection_check.py`
+- Connect result: `connect success`
+- Programming mode result: `MiniSdk.enter_program()` succeeded and returned a firmware response body for `Alpha_Mini_outEdu-V1.4.4.888`
+- Release result: `quit_program()` and `release()` completed without error
+- Assessment: the full discovery → connect → programming mode → shutdown flow completed successfully on the EDU device.

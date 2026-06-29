@@ -1,0 +1,6 @@
+Task 9 evidence
+
+- Copied `mini_demo/test/test_connect.py` to `alpha_mini_connection_check.py` outside `mini_demo/`.
+- Confirmed the copied file contains the expected `test_connect` references.
+- Confirmed `git -C mini_demo status --short` returned no setup edits.
+- Original demo remained read-only during this step.

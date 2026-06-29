@@ -1,0 +1,110 @@
+TASK-3 GUIDANCE ROBOT — EVIDENCE LOG
+Date: 2026-06-26
+Author: Sisyphus-Junior (claude-sonnet-4-6)
+
+===========================================================================
+BASELINE
+===========================================================================
+
+Command:  ./.venv/bin/python main.py
+Output:   Hi, PyCharm
+
+This is the pre-implementation baseline, captured before main.py was changed.
+
+===========================================================================
+FILES CREATED / MODIFIED
+===========================================================================
+
+CREATED:  guidance_robot.py
+MODIFIED: main.py
+CREATED:  tests/test_guidance_robot.py
+
+Files NOT touched (per scope constraint):
+  flight_data.py, speech_logic.py, flights.json, mini_demo/
+
+===========================================================================
+UNIT TESTS
+===========================================================================
+
+Command:
+  ./.venv/bin/python -m unittest discover -s tests -p "test_guidance_robot.py" -v
+
+Result:
+  Ran 25 tests in 0.011s — OK
+
+Test classes:
+  TestIdleToConfirmation      (4 tests)
+  TestCancelPath              (2 tests)
+  TestUnknownFlightCode       (3 tests)
+  TestLiveScheduleLookup      (1 test)
+  TestReplaceCodeWhileAwaiting(2 tests)
+  TestIgnoredUtterances       (4 tests)
+  TestMsgTextProtocol         (2 tests)
+  TestMalformedInput          (4 tests)
+  TestRunnerState             (3 tests)
+
+===========================================================================
+FULL REGRESSION CHECK
+===========================================================================
+
+Command:
+  ./.venv/bin/python -m unittest discover -s tests -p "test_*.py" -v
+
+Result:
+  Ran 99 tests in 0.020s — OK
+  (test_flight_data: 24, test_speech_logic: 50, test_guidance_robot: 25)
+  Zero regressions.
+
+===========================================================================
+SMOKE HARNESS
+===========================================================================
+
+Scenario 1: hey mini TR123 (unknown code) -> yes -> rejection
+  Spoken: ['Did you say flight TR123?',
+           'Sorry, I could not find that flight. Please check the board and try again.']
+  PASS: rejection phrase present
+
+Scenario 2: hey mini BA115 -> yes -> belt announcement
+  After wake phrase: ['Did you say flight BA115?']
+  After yes:         ['Did you say flight BA115?', "Let's go to belt 5."]
+  PASS: confirmation -> belt sequence correct
+
+Scenario 3: hey mini BA115 -> no -> cancel
+  After no: ['Did you say flight BA115?',
+             'Okay, cancelled. Say hey mini followed by a flight code when ready.']
+  PASS: cancel phrase present
+
+All smoke checks passed.
+
+===========================================================================
+ADVERSARIAL PROBES COVERED
+===========================================================================
+
+malformed input:
+  - test_partial_wake_hey_only_is_ignored: "hey BA115" (missing "mini") -> ignored
+  - test_spoken_digits_in_wake_phrase: "hey mini BA one one five" -> BA115 extracted
+  - test_noise_before_wake_phrase: "um excuse me hey mini BA115" -> BA115 extracted
+  - test_yes_with_extra_words_is_not_confirmation: "yes please" -> state unchanged
+
+stale state:
+  - test_removed_code_produces_rejection: code removed between wake and confirm -> NOT_FOUND
+  - test_updated_belt_reflected_on_confirmation: belt changed between wake and confirm -> new belt used
+  - FlightSchedule.lookup() called on every confirmation (no in-runner cache)
+
+misleading success output:
+  - smoke harness prints the actual spoken[] list, not just assertion results
+  - _FakeMsg protocol tests prove .text attribute path works same as string path
+
+===========================================================================
+DESIGN NOTES
+===========================================================================
+
+- Connection identity reused from alpha_mini_connection_check.py:
+    serial suffix "30000181", RobotType.EDU
+- SDK imports are guarded by try/except ImportError so all tests and the
+  smoke harness run without the Alpha Mini SDK installed
+- build_speech_handler() is the only public testable unit; all state
+  transitions go through it
+- asyncio.create_task() used in _make_tts_speaker() so the sync callback
+  never blocks the event loop
+- Event loop kept alive with run_forever() matching demo_speech_recognize.py

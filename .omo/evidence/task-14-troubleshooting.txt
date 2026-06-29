@@ -1,0 +1,6 @@
+Task 14 evidence
+
+- Initial discovery with `RobotType.MINI` and suffix `181` timed out.
+- Switching to the discovered robot identity `Edu_EAA007UBT30000181` and suffix `30000181` restored discovery.
+- No firewall or local-network permission change was needed after the robot joined the same Wi-Fi network.
+- Assessment: the blocker was an incorrect robot type/suffix assumption, not an SDK or PyCharm defect.

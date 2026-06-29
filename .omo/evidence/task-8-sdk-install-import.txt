@@ -1,0 +1,6 @@
+Date: 2026-06-15
+Checked with: `./.venv/bin/pip show alphamini`
+Package: `alphamini==1.2.0`
+Location: `/Users/marcus/Desktop/team project/.venv/lib/python3.9/site-packages`
+Checked with: `./.venv/bin/python -c "import mini.mini_sdk as MiniSdk; print('OK')"`
+Result: `OK`

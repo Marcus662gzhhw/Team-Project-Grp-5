@@ -1,0 +1,7 @@
+Task 13 evidence
+
+- PyCharm run configuration created: `Alpha Mini Connection Check`
+- Script target: `alpha_mini_connection_check.py`
+- Working directory: project root
+- Interpreter alignment: matches `/Users/marcus/Desktop/team project/.venv/bin/python`
+- Terminal smoke test already confirmed discovery, connect, programming mode, and shutdown on the same script/config path.

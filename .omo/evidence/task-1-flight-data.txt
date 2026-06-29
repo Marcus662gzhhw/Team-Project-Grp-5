@@ -1,0 +1,91 @@
+task-1-flight-data evidence
+===========================
+Date: 2026-06-26
+
+FILES CREATED
+-------------
+flight_data.py          — core module (stdlib only)
+flights.json            — root-level schedule fixture
+tests/test_flight_data.py — 24 unittest cases
+tests/__init__.py       — empty; already existed
+
+AUTOMATED VERIFICATION
+----------------------
+Command:
+  .venv/bin/python -m unittest discover -s tests -p "test_flight_data.py" -v
+
+Result:
+  Ran 24 tests in 0.008s — OK (0 failures, 0 errors)
+
+Test classes and counts:
+  TestNormalizeCode          9 tests  — whitespace, case, digit words, mixed
+  TestFlightScheduleLookup   6 tests  — happy path, unknown code, voice variants
+  TestHotReload              5 tests  — mtime change, no-change no-op, removed code
+  TestLastGoodFallback       4 tests  — bad JSON, wrong root type, non-int belt, recovery
+
+MANUAL HOT-RELOAD SMOKE TEST
+-----------------------------
+Command (condensed):
+  .venv/bin/python -c "
+    import json, os, tempfile
+    from flight_data import FlightSchedule
+    tmp = tempfile.NamedTemporaryFile(...)
+    json.dump({'BA115': 5, 'EK202': 3}, tmp)
+    schedule = FlightSchedule(tmp.name)
+    print(schedule.lookup('BA115'))          # => 5
+    # overwrite file + bump mtime
+    json.dump({'BA115': 99, 'SQ321': 2}, ...)
+    os.utime(tmp.name, (mtime+2, mtime+2))
+    print(schedule.lookup('BA115'))          # => 99  (hot-reloaded)
+    print(schedule.lookup('SQ321'))          # => 2   (new code)
+    print(schedule.lookup('EK202'))          # => None (removed)
+  "
+
+Output:
+  [before edit] BA115 -> belt 5
+  [after edit]  BA115 -> belt 99
+  [after edit]  SQ321 -> belt 2
+  [after edit]  EK202 -> belt None
+  Temp file cleaned up.
+
+ADVERSARIAL CLASSES PROBED
+---------------------------
+malformed input       PASS — test_malformed_json_keeps_last_good
+                             test_wrong_root_type_keeps_last_good
+                             test_non_integer_belt_keeps_last_good
+stale state           PASS — test_no_reload_without_mtime_change
+                             test_reload_after_mtime_change
+misleading success    PASS — smoke test uses a real file edit + explicit mtime bump;
+                             before/after values differ, confirming a genuine reload
+dirty worktree        N/A  — only new files touched
+flaky tests           PASS — all tests use deterministic tempfiles + explicit utime()
+
+CLEANUP
+-------
+No temporary files left on disk; smoke test calls os.unlink() before exit.
+
+PATCH — 2026-06-26: nanosecond mtime fix
+-----------------------------------------
+Root cause: os.path.getmtime() returns a float; os.utime() with float seconds
+cannot restore the exact mtime on APFS because the filesystem stores mtime at
+microsecond resolution and the float→seconds→float round-trip loses precision.
+
+Fix applied:
+  flight_data.py      — _mtime field renamed to _mtime_ns (Optional[int]);
+                        os.path.getmtime() replaced with os.stat().st_mtime_ns;
+                        comparison and assignment use the integer ns value.
+  tests/test_flight_data.py
+                      — Both _bump_mtime helpers use os.utime(ns=(...)) with
+                        +2_000_000_000 ns offset.
+                      — TestHotReload.setUp pins the file to a microsecond-
+                        aligned epoch (1_750_000_000_000_000_000 ns) before
+                        constructing FlightSchedule, then snapshots the post-
+                        utime ns as self._stable_ns.
+                      — test_no_reload_without_mtime_change restores using
+                        self._stable_ns via os.utime(ns=(...)), giving an exact
+                        integer round-trip.
+                      — Removed unused `import time`.
+
+Re-verification:
+  Ran 24 tests in 0.008s — OK (0 failures, 0 errors)
+  Manual smoke test: before=5, after=99, new=2, removed=None — PASS
