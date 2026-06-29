@@ -52,12 +52,24 @@ class _FakeMsg:
         self.text = text
 
 
-def _make_schedule(mapping: dict) -> tuple:
-    """Write mapping to a temp JSON file; return (FlightSchedule, path)."""
+def _schedule_data(flights: dict[str, str]) -> dict[str, dict[str, str]]:
+    return {
+        "belts": {
+            "A": "front",
+            "B": "left",
+            "C": "right",
+            "D": "back",
+        },
+        "flights": flights,
+    }
+
+
+def _make_schedule(flights: dict[str, str]) -> tuple:
+    """Write schedule data to a temp JSON file; return (FlightSchedule, path)."""
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(mapping, fh)
+        json.dump(_schedule_data(flights), fh)
     return FlightSchedule(path), path
 
 
@@ -75,7 +87,7 @@ class TestIdleToConfirmation(unittest.TestCase):
     """IDLE state: wake phrase with known flight code moves to AWAITING_CONFIRMATION."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": 5})
+        self.schedule, self.path = _make_schedule({"BA115": "A"})
         self.spoken = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
@@ -100,7 +112,7 @@ class TestIdleToConfirmation(unittest.TestCase):
         # Given: runner is IDLE
         # When: "hey mini EK202" is heard
         # Then: spoken text contains "EK202"
-        self.schedule, self.path = _make_schedule({"EK202": 3})
+        self.schedule, self.path = _make_schedule({"EK202": "B"})
         self.state = _RunnerState()
         self.handler = build_speech_handler(
             self.state, self.schedule, self.spoken.append
@@ -119,14 +131,15 @@ class TestIdleToConfirmation(unittest.TestCase):
         self.assertIsNone(self.state.pending_code)
         belt_lines = [s for s in self.spoken if "belt" in s.lower()]
         self.assertEqual(len(belt_lines), 1)
-        self.assertIn("5", belt_lines[0])
+        self.assertIn("belt A", belt_lines[0])
+        self.assertIn("front", belt_lines[0])
 
     def test_belt_announcement_format(self):
-        # Given/When: full confirmation flow for BA115 (belt 5)
+        # Given/When: full confirmation flow for BA115 (belt A, front)
         # Then: the announcement matches the expected template
         self.handler("hey mini BA115")
         self.handler("yes")
-        belt_msg = _BELT_ANNOUNCE.format(belt=5)
+        belt_msg = _BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front")
         self.assertIn(belt_msg, self.spoken)
 
 
@@ -139,7 +152,7 @@ class TestCancelPath(unittest.TestCase):
     """AWAITING_CONFIRMATION: 'no' cancels and returns to IDLE."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": 5})
+        self.schedule, self.path = _make_schedule({"BA115": "A"})
         self.spoken = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
@@ -179,7 +192,7 @@ class TestUnknownFlightCode(unittest.TestCase):
     """Unknown code at confirmation time produces rejection, not a crash."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": 5})
+        self.schedule, self.path = _make_schedule({"BA115": "A"})
         self.spoken = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
@@ -215,7 +228,7 @@ class TestUnknownFlightCode(unittest.TestCase):
 
         # Remove BA115 from the schedule before confirmation arrives.
         with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump({"EK202": 3}, fh)
+            json.dump(_schedule_data({"EK202": "B"}), fh)
         _bump_mtime(self.path)
 
         self.handler("yes")
@@ -234,7 +247,7 @@ class TestLiveScheduleLookup(unittest.TestCase):
     """Belt number reflects the schedule at confirmation time, not wake time."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": 5})
+        self.schedule, self.path = _make_schedule({"BA115": "A"})
         self.spoken = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
@@ -245,19 +258,19 @@ class TestLiveScheduleLookup(unittest.TestCase):
         os.unlink(self.path)
 
     def test_updated_belt_reflected_on_confirmation(self):
-        # Given: BA115 is at belt 5 when wake phrase is heard
-        # When: schedule updates belt to 9 before confirmation
-        # Then: belt 9 is announced
+        # Given: BA115 is at belt A/front when wake phrase is heard
+        # When: schedule updates BA115 to belt C/right before confirmation
+        # Then: belt C/right is announced
         self.handler("hey mini BA115")
 
         with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump({"BA115": 9}, fh)
+            json.dump(_schedule_data({"BA115": "C"}), fh)
         _bump_mtime(self.path)
 
         self.handler("yes")
 
-        self.assertIn(_BELT_ANNOUNCE.format(belt=9), self.spoken)
-        self.assertNotIn(_BELT_ANNOUNCE.format(belt=5), self.spoken)
+        self.assertIn(_BELT_ANNOUNCE.format(code="BA115", belt="C", direction="right"), self.spoken)
+        self.assertNotIn(_BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"), self.spoken)
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +282,7 @@ class TestReplaceCodeWhileAwaiting(unittest.TestCase):
     """Hearing a new wake phrase while awaiting replaces the pending code."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": 5, "EK202": 3})
+        self.schedule, self.path = _make_schedule({"BA115": "A", "EK202": "B"})
         self.spoken = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
@@ -292,13 +305,13 @@ class TestReplaceCodeWhileAwaiting(unittest.TestCase):
     def test_confirmation_after_replacement_uses_new_code(self):
         # Given: code replaced from BA115 to EK202
         # When: "yes" is heard
-        # Then: belt 3 (EK202's belt) is announced
+        # Then: belt B/left (EK202's belt) is announced
         self.handler("hey mini BA115")
         self.handler("hey mini EK202")
         self.handler("yes")
 
-        self.assertIn(_BELT_ANNOUNCE.format(belt=3), self.spoken)
-        self.assertNotIn(_BELT_ANNOUNCE.format(belt=5), self.spoken)
+        self.assertIn(_BELT_ANNOUNCE.format(code="EK202", belt="B", direction="left"), self.spoken)
+        self.assertNotIn(_BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"), self.spoken)
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +323,7 @@ class TestIgnoredUtterances(unittest.TestCase):
     """Non-command utterances in either state produce no output and no state change."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": 5})
+        self.schedule, self.path = _make_schedule({"BA115": "A"})
         self.spoken = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
@@ -363,7 +376,7 @@ class TestMsgTextProtocol(unittest.TestCase):
     """Handler correctly extracts .text from message objects."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": 5})
+        self.schedule, self.path = _make_schedule({"BA115": "A"})
         self.spoken = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
@@ -386,7 +399,7 @@ class TestMsgTextProtocol(unittest.TestCase):
         # Then: belt announcement is spoken
         self.handler(_FakeMsg("hey mini BA115"))
         self.handler(_FakeMsg("yes"))
-        self.assertIn(_BELT_ANNOUNCE.format(belt=5), self.spoken)
+        self.assertIn(_BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"), self.spoken)
 
 
 # ---------------------------------------------------------------------------
@@ -398,7 +411,7 @@ class TestMalformedInput(unittest.TestCase):
     """ASR noise and partial wake phrases are handled without crashing."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": 5})
+        self.schedule, self.path = _make_schedule({"BA115": "A"})
         self.spoken = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
