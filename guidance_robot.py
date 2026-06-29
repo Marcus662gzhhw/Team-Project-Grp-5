@@ -1,8 +1,8 @@
 """guidance_robot.py - Alpha Mini baggage-belt guidance runner.
 
 Listens for speech via ObserveSpeechRecognise, parses utterances through
-speech_logic helpers, looks up belt numbers from a live FlightSchedule, and
-responds via StartPlayTTS.
+speech_logic helpers, looks up belt letters and directions from a live
+FlightSchedule, and responds via StartPlayTTS.
 
 State machine
 -------------
@@ -74,7 +74,7 @@ _SEARCH_TIMEOUT_S: int = 10
 # ---------------------------------------------------------------------------
 
 _CONFIRM_PROMPT: str = "Did you say flight {code}?"
-_BELT_ANNOUNCE: str = "Let's go to belt {belt}."
+_BELT_ANNOUNCE: str = "Flight {code} is at belt {belt}, to my {direction}. Let's go."
 _CANCEL_REPLY: str = "Okay, cancelled. Say hey mini followed by a flight code when ready."
 _NOT_FOUND_REPLY: str = "Sorry, I could not find that flight. Please check the board and try again."
 
@@ -188,9 +188,10 @@ def _handle_awaiting(
         runner_state.reset()
         # Consult the live schedule on every lookup so removed/updated codes
         # take effect without restarting the runner.
-        belt = schedule.lookup(code or "")
-        if belt is not None:
-            speak(_BELT_ANNOUNCE.format(belt=belt))
+        result = schedule.lookup_belt_and_direction(code or "")
+        if result is not None:
+            belt, direction = result
+            speak(_BELT_ANNOUNCE.format(code=code or "", belt=belt, direction=direction))
         else:
             speak(_NOT_FOUND_REPLY)
 
