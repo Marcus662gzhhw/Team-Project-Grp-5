@@ -361,5 +361,82 @@ class TestClassifyConfirmation(unittest.TestCase):
         self.assertIsNone(classify_confirmation("   "))
 
 
+# ---------------------------------------------------------------------------
+# Real-ASR tolerance (transcriptions observed live from the Alpha Mini)
+# ---------------------------------------------------------------------------
+
+
+class TestRealAsrTolerance(unittest.TestCase):
+    """Regression cover for the robot's actual STT output.
+
+    The Alpha Mini renders "hey mini" as "hey minnie" and appends punctuation
+    ("ba115.", "Yes.", "No,"). These were captured during a live robot test;
+    the parser must tolerate them.
+    """
+
+    def test_homophone_wake_with_period(self):
+        # Given: "Hey Minnie." — homophone of the wake phrase
+        # When/Then: wake phrase is detected
+        self.assertTrue(has_wake_phrase("Hey Minnie."))
+
+    def test_homophone_wake_with_comma_and_code(self):
+        # Given: "Hey, Minnie ba115." — comma + homophone + trailing period
+        # When/Then: wake detected and code extracted
+        self.assertTrue(has_wake_phrase("Hey, Minnie ba115."))
+        self.assertEqual(extract_flight_code("Hey, Minnie ba115."), "BA115")
+
+    def test_homophone_wake_lowercase_code(self):
+        # Given: "hey minnie sq318"
+        # When/Then: code extracted and uppercased
+        self.assertEqual(extract_flight_code("hey minnie sq318"), "SQ318")
+
+    def test_homophone_wake_ek120(self):
+        # Given: "Hey Minnie, EK120."
+        self.assertEqual(extract_flight_code("Hey Minnie, EK120."), "EK120")
+
+    def test_homophone_wake_qr845(self):
+        # Given: "Hey Minnie QR845."
+        self.assertEqual(extract_flight_code("Hey Minnie QR845."), "QR845")
+
+    def test_hi_mini_variant(self):
+        # Given: "hi mini TR1" — alternate wake variant
+        self.assertTrue(has_wake_phrase("hi mini TR1"))
+        self.assertEqual(extract_flight_code("hi mini TR1"), "TR1")
+
+    def test_uppercase_wake(self):
+        # Given: "HEY MINI" — case-insensitive
+        self.assertTrue(has_wake_phrase("HEY MINI"))
+
+    def test_spaced_code_still_works(self):
+        # Given: "hey mini tr 123" — existing spaced behavior preserved
+        self.assertEqual(extract_flight_code("hey mini tr 123"), "TR123")
+
+    def test_spoken_digits_still_work(self):
+        # Given: "hey mini ba one one five" — spoken-digit behavior preserved
+        self.assertEqual(extract_flight_code("hey mini ba one one five"), "BA115")
+
+    def test_wake_without_code_returns_none(self):
+        # Given: "Hey Minnie." — wake but no following code
+        self.assertIsNone(extract_flight_code("Hey Minnie."))
+
+    def test_code_without_wake_returns_none(self):
+        # Given: "B, a 115." — no wake phrase present
+        self.assertFalse(has_wake_phrase("B, a 115."))
+        self.assertIsNone(extract_flight_code("B, a 115."))
+
+    def test_non_command_sentence(self):
+        # Given: unrelated chatter
+        self.assertFalse(has_wake_phrase("the weather is nice"))
+        self.assertIsNone(extract_flight_code("the weather is nice"))
+
+    def test_yes_with_period(self):
+        # Given: "Yes." — ASR trailing period
+        self.assertEqual(classify_confirmation("Yes."), "yes")
+
+    def test_no_with_comma(self):
+        # Given: "No," — ASR trailing comma
+        self.assertEqual(classify_confirmation("No,"), "no")
+
+
 if __name__ == "__main__":
     unittest.main()
