@@ -7,6 +7,7 @@ All public functions are deterministic and side-effect-free.
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 # ---------------------------------------------------------------------------
@@ -14,6 +15,12 @@ from typing import Optional
 # ---------------------------------------------------------------------------
 
 WAKE_PHRASE: str = "hey mini"
+
+# Real ASR renders "hey mini" as "hey minnie", "hi mini", etc. Match all.
+_WAKE_VARIANTS: tuple[str, ...] = ("hey mini", "hey minnie", "hi mini", "hi minnie")
+
+# Strip everything that is not a word char or space (ASR adds "." and ",").
+_PUNCT_RE = re.compile(r"[^\w\s]")
 
 # Spoken English digit words → digit characters.
 # Only single digits are supported; compound words ("twenty-three") are not
@@ -57,47 +64,54 @@ def _normalise_tokens(tokens: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _strip_punct(text: str) -> str:
+    return re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", text)).strip()
+
+
+def _find_wake(lowered: str) -> Optional[int]:
+    """Return the end index just past the first wake variant, else None."""
+    for variant in _WAKE_VARIANTS:
+        idx = lowered.find(variant)
+        if idx != -1:
+            return idx + len(variant)
+    return None
+
+
 def has_wake_phrase(text: str) -> bool:
-    """Return True when *text* contains the wake phrase (case-insensitive)."""
-    return WAKE_PHRASE in text.strip().lower()
+    """Return True when *text* contains a wake-phrase variant (case-insensitive)."""
+    lowered = _strip_punct(text.strip().lower())
+    return _find_wake(lowered) is not None
 
 
 def extract_flight_code(text: str) -> Optional[str]:
     """
     Return the normalised flight-code token that follows the wake phrase.
 
-    Returns None when:
-    - the wake phrase is absent, or
-    - nothing follows the wake phrase.
-
-    The returned string has no embedded spaces; digit words are collapsed to
-    digit characters and all alphabetic characters are uppercased.
+    Returns None when the wake phrase is absent or nothing follows it.
+    Tolerant of ASR punctuation ("ba115.", "B, a 115") and wake variants
+    ("hey minnie").
 
     Examples
     --------
     >>> extract_flight_code("hey mini TR123")
     'TR123'
-    >>> extract_flight_code("hey mini tr 123")
-    'TR123'
+    >>> extract_flight_code("Hey Minnie ba115.")
+    'BA115'
     >>> extract_flight_code("the weather is nice")
     None
     """
-    lowered = text.strip().lower()
-    phrase = WAKE_PHRASE  # e.g. "hey mini"
+    lowered = _strip_punct(text.strip().lower())
 
-    if phrase not in lowered:
+    end = _find_wake(lowered)
+    if end is None:
         return None
 
-    # Find the position immediately after the wake phrase.
-    after_phrase = lowered[lowered.index(phrase) + len(phrase):]
-
-    # Tokenise on whitespace; drop empty strings from leading spaces.
+    after_phrase = lowered[end:]
     tokens = [t for t in after_phrase.split() if t]
 
     if not tokens:
         return None
 
-    # Normalise all tokens, then join without spaces to form the flight code.
     normalised = _normalise_tokens(tokens)
     return "".join(normalised)
 
@@ -139,7 +153,7 @@ def classify_confirmation(text: str) -> Optional[str]:
     >>> classify_confirmation("maybe")
     None
     """
-    normalised = text.strip().lower()
+    normalised = _strip_punct(text.strip().lower()).strip()
     if normalised in _AFFIRMATIVE:
         return "yes"
     if normalised in _NEGATIVE:

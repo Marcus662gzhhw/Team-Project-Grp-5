@@ -1,8 +1,8 @@
 """guidance_robot.py - Alpha Mini baggage-belt guidance runner.
 
 Listens for speech via ObserveSpeechRecognise, parses utterances through
-speech_logic helpers, looks up belt numbers from a live FlightSchedule, and
-responds via StartPlayTTS.
+speech_logic helpers, looks up belt letters and directions from a live
+FlightSchedule, and responds via StartPlayTTS.
 
 State machine
 -------------
@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -74,7 +75,7 @@ _SEARCH_TIMEOUT_S: int = 10
 # ---------------------------------------------------------------------------
 
 _CONFIRM_PROMPT: str = "Did you say flight {code}?"
-_BELT_ANNOUNCE: str = "Let's go to belt {belt}."
+_BELT_ANNOUNCE: str = "Flight {code} is at belt {belt}, to my {direction}. Let's go."
 _CANCEL_REPLY: str = "Okay, cancelled. Say hey mini followed by a flight code when ready."
 _NOT_FOUND_REPLY: str = "Sorry, I could not find that flight. Please check the board and try again."
 
@@ -140,6 +141,8 @@ def build_speech_handler(
             text = str(msg)
 
         logger.debug("ASR text received: %r  state=%s", text, runner_state.state)
+        if os.environ.get("ALPHA_MINI_DEBUG_ASR") == "1":
+            print(f"[ASR] heard={text!r} state={runner_state.state}", flush=True)
 
         if runner_state.state is _State.IDLE:
             _handle_idle(text, runner_state, schedule, speak)
@@ -188,9 +191,10 @@ def _handle_awaiting(
         runner_state.reset()
         # Consult the live schedule on every lookup so removed/updated codes
         # take effect without restarting the runner.
-        belt = schedule.lookup(code or "")
-        if belt is not None:
-            speak(_BELT_ANNOUNCE.format(belt=belt))
+        result = schedule.lookup_belt_and_direction(code or "")
+        if result is not None:
+            belt, direction = result
+            speak(_BELT_ANNOUNCE.format(code=code or "", belt=belt, direction=direction))
         else:
             speak(_NOT_FOUND_REPLY)
 
@@ -263,15 +267,21 @@ async def _connect_robot() -> bool:
         logger.error("Connection to robot failed.")
         return False
 
-    await MiniSdk.enter_program()  # type: ignore[name-defined]
-    await asyncio.sleep(6)  # let the robot finish its "enter program" TTS
+    # Speech recognition only fires when the robot is OUT of programming mode.
+    # Default: do NOT enter program mode. Set ALPHA_MINI_ENTER_PROGRAM=1 to opt in.
+    if os.environ.get("ALPHA_MINI_ENTER_PROGRAM") == "1":
+        await MiniSdk.enter_program()  # type: ignore[name-defined]
+        await asyncio.sleep(6)  # let the robot finish its "enter program" TTS
+    else:
+        logger.info("Staying out of programming mode (speech recognition active).")
     return True
 
 
 async def _disconnect_robot() -> None:
     if not _SDK_AVAILABLE:
         return
-    await MiniSdk.quit_program()  # type: ignore[name-defined]
+    if os.environ.get("ALPHA_MINI_ENTER_PROGRAM") == "1":
+        await MiniSdk.quit_program()  # type: ignore[name-defined]
     await MiniSdk.release()  # type: ignore[name-defined]
 
 

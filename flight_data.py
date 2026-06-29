@@ -1,14 +1,14 @@
 """flight_data.py — mtime-based hot-reloading flight-to-belt schedule.
 
-The schedule is stored in a JSON file as a flat mapping of flight code
-to belt number (integer).  FlightSchedule re-reads that file only when
-its mtime changes, and keeps the last successfully-parsed mapping if
-the new content is malformed.
+The schedule is stored in a JSON file with belt directions and flight
+assignments.  FlightSchedule re-reads that file only when its mtime
+changes, and keeps the last successfully-parsed mapping if the new
+content is malformed.
 
 Typical usage
 -------------
 schedule = FlightSchedule("flights.json")
-belt = schedule.lookup("ba 1 1 5")   # returns 5 (or None if not found)
+belt = schedule.lookup("ba 1 1 5")   # returns "A" (or None if not found)
 """
 
 import json
@@ -38,6 +38,9 @@ _DIGIT_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SCHEDULE_KEYS: set[str] = {"belts", "flights"}
+_VALID_DIRECTIONS: set[str] = {"front", "back", "left", "right"}
+
 
 def normalize_code(raw: str) -> str:
     """Return a canonical flight-code string for comparison.
@@ -54,10 +57,10 @@ def normalize_code(raw: str) -> str:
     return step.upper()
 
 
-def _parse_schedule(path: str) -> dict[str, int]:
+def _parse_schedule(path: str) -> tuple[dict[str, str], dict[str, str]]:
     """Load and validate the JSON schedule file.
 
-    Returns a dict mapping normalized flight codes to belt integers.
+    Returns normalized flight-to-belt and belt-to-direction mappings.
     Raises ValueError or json.JSONDecodeError on any problem so the
     caller can decide whether to keep the last-good mapping.
     """
@@ -67,15 +70,45 @@ def _parse_schedule(path: str) -> dict[str, int]:
     if not isinstance(raw, dict):
         raise ValueError(f"Schedule root must be a JSON object, got {type(raw).__name__}")
 
-    result: dict[str, int] = {}
-    for key, val in raw.items():
+    actual_keys = set(raw.keys())
+    if actual_keys != _SCHEDULE_KEYS:
+        missing = _SCHEDULE_KEYS - actual_keys
+        extra = actual_keys - _SCHEDULE_KEYS
+        raise ValueError(f"Schedule must contain exactly belts and flights; missing={missing}, extra={extra}")
+
+    belts = raw["belts"]
+    flights = raw["flights"]
+    if not isinstance(belts, dict):
+        raise ValueError(f"Schedule belts must be a JSON object, got {type(belts).__name__}")
+    if not isinstance(flights, dict):
+        raise ValueError(f"Schedule flights must be a JSON object, got {type(flights).__name__}")
+
+    belt_to_direction: dict[str, str] = {}
+    for key, val in belts.items():
+        if not isinstance(key, str):
+            raise ValueError(f"Belt id key must be a string, got {type(key).__name__}: {key!r}")
+        belt = key.strip().upper()
+        if not belt:
+            raise ValueError("Belt id must not be empty")
+        if not isinstance(val, str):
+            raise ValueError(f"Direction for belt {key!r} must be a string, got {type(val).__name__}: {val!r}")
+        direction = val.strip().lower()
+        if direction not in _VALID_DIRECTIONS:
+            raise ValueError(f"Direction for belt {key!r} must be one of {_VALID_DIRECTIONS}, got {val!r}")
+        belt_to_direction[belt] = direction
+
+    flight_to_belt: dict[str, str] = {}
+    for key, val in flights.items():
         if not isinstance(key, str):
             raise ValueError(f"Flight code key must be a string, got {type(key).__name__}: {key!r}")
-        if not isinstance(val, int) or isinstance(val, bool):
-            raise ValueError(f"Belt for {key!r} must be an integer, got {type(val).__name__}: {val!r}")
-        result[normalize_code(key)] = val
+        if not isinstance(val, str):
+            raise ValueError(f"Belt for {key!r} must be a string, got {type(val).__name__}: {val!r}")
+        belt = val.strip().upper()
+        if belt not in belt_to_direction:
+            raise ValueError(f"Flight {key!r} references unknown belt {val!r}")
+        flight_to_belt[normalize_code(key)] = belt
 
-    return result
+    return flight_to_belt, belt_to_direction
 
 
 class FlightSchedule:
@@ -88,7 +121,8 @@ class FlightSchedule:
     def __init__(self, path: str) -> None:
         self._path = path
         self._mtime_ns: Optional[int] = None  # nanosecond integer — exact equality
-        self._mapping: dict[str, int] = {}
+        self._flight_to_belt: dict[str, str] = {}
+        self._belt_to_direction: dict[str, str] = {}
         # Eagerly load on construction so callers get immediate feedback.
         self._try_reload()
 
@@ -96,19 +130,35 @@ class FlightSchedule:
     # Public API
     # ------------------------------------------------------------------
 
-    def lookup(self, raw_code: str) -> Optional[int]:
-        """Return the belt number for *raw_code*, or None if not found.
+    def lookup(self, raw_code: str) -> Optional[str]:
+        """Return the belt letter for *raw_code*, or None if not found.
 
         The file is re-checked on every call; a reload only happens when
         the mtime has changed.
         """
         self._try_reload()
-        return self._mapping.get(normalize_code(raw_code))
+        return self._flight_to_belt.get(normalize_code(raw_code))
+
+    def direction_for_belt(self, belt: str) -> Optional[str]:
+        """Return the direction for *belt*, or None if not found."""
+        self._try_reload()
+        return self._belt_to_direction.get(belt.strip().upper())
+
+    def lookup_belt_and_direction(self, raw_code: str) -> Optional[tuple[str, str]]:
+        """Return (belt letter, direction) for *raw_code*, or None if not found."""
+        self._try_reload()
+        belt = self._flight_to_belt.get(normalize_code(raw_code))
+        if belt is None:
+            return None
+        direction = self._belt_to_direction.get(belt)
+        if direction is None:
+            return None
+        return belt, direction
 
     @property
-    def mapping(self) -> dict[str, int]:
+    def mapping(self) -> dict[str, str]:
         """Read-only snapshot of the current in-memory mapping."""
-        return dict(self._mapping)
+        return dict(self._flight_to_belt)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -133,7 +183,7 @@ class FlightSchedule:
             return  # file unchanged — skip the parse
 
         try:
-            new_mapping = _parse_schedule(self._path)
+            flight_to_belt, belt_to_direction = _parse_schedule(self._path)
         except (json.JSONDecodeError, ValueError, OSError) as exc:
             logger.warning(
                 "Schedule reload failed for %r (keeping last-good mapping): %s",
@@ -145,6 +195,7 @@ class FlightSchedule:
             self._mtime_ns = current_mtime_ns
             return
 
-        self._mapping = new_mapping
+        self._flight_to_belt = flight_to_belt
+        self._belt_to_direction = belt_to_direction
         self._mtime_ns = current_mtime_ns
-        logger.info("Schedule reloaded from %r (%d entries)", self._path, len(new_mapping))
+        logger.info("Schedule reloaded from %r (%d entries)", self._path, len(flight_to_belt))

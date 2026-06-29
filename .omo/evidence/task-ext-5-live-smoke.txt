@@ -1,0 +1,11 @@
+# task-ext-5 live launcher (pre-speech verification)
+date: Mon Jun 29 14:04:51 +08 2026
+cmd: ./.venv/bin/python -u main.py  (ran ~32s, then SIGINT)
+---
+Observed: 'Guidance runner started. Say hey mini <flight code> to begin.'
+This line prints only AFTER _connect_robot() returns True; on connect failure
+the runner logs 'Could not connect to robot; aborting' and exits instead.
+=> main.py connects to the live robot and reaches the LISTENING state.
+
+REMAINING (human-in-the-loop): spoken 'hey mini BA115' -> 'yes' -> belt 5,
+then mid-session flights.json edit to confirm hot reload. Needs a person at the robot.

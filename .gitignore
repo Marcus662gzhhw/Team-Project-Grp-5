@@ -3,3 +3,8 @@ __pycache__/
 *.pyc
 .DS_Store
 .omo/run-continuation/
+.omo/boulder.json
+.vscode/
+
+# Vendored Alpha Mini SDK demo clone (has its own .git/ - not part of this repo)
+mini_demo/
