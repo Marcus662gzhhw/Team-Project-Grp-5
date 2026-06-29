@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -140,6 +141,8 @@ def build_speech_handler(
             text = str(msg)
 
         logger.debug("ASR text received: %r  state=%s", text, runner_state.state)
+        if os.environ.get("ALPHA_MINI_DEBUG_ASR") == "1":
+            print(f"[ASR] heard={text!r} state={runner_state.state}", flush=True)
 
         if runner_state.state is _State.IDLE:
             _handle_idle(text, runner_state, schedule, speak)
@@ -264,15 +267,21 @@ async def _connect_robot() -> bool:
         logger.error("Connection to robot failed.")
         return False
 
-    await MiniSdk.enter_program()  # type: ignore[name-defined]
-    await asyncio.sleep(6)  # let the robot finish its "enter program" TTS
+    # Speech recognition only fires when the robot is OUT of programming mode.
+    # Default: do NOT enter program mode. Set ALPHA_MINI_ENTER_PROGRAM=1 to opt in.
+    if os.environ.get("ALPHA_MINI_ENTER_PROGRAM") == "1":
+        await MiniSdk.enter_program()  # type: ignore[name-defined]
+        await asyncio.sleep(6)  # let the robot finish its "enter program" TTS
+    else:
+        logger.info("Staying out of programming mode (speech recognition active).")
     return True
 
 
 async def _disconnect_robot() -> None:
     if not _SDK_AVAILABLE:
         return
-    await MiniSdk.quit_program()  # type: ignore[name-defined]
+    if os.environ.get("ALPHA_MINI_ENTER_PROGRAM") == "1":
+        await MiniSdk.quit_program()  # type: ignore[name-defined]
     await MiniSdk.release()  # type: ignore[name-defined]
 
 
