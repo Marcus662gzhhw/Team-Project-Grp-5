@@ -86,7 +86,7 @@ Wave 3 (depends on Wave 2):
   Acceptance criteria: this plan records the integer-belt decision and the live-link evidence.
   Commit: No | n/a
 
-- [ ] 4. GitHub visibility: commit milestone artifacts and push the `alpha-mini-guidance-extension` branch
+- [x] 4. GitHub visibility: commit milestone artifacts and push the `alpha-mini-guidance-extension` branch
   What to do / Must NOT do: Stage the plan/evidence artifacts and push the branch with upstream tracking so the team can see this milestone. Do not commit `.venv/`, caches, or `.DS_Store`. Do not push to `main`.
   Parallelization: Wave 3 | Blocked by: 3 | Blocks: none
   References: `.gitignore:1-5`

@@ -1,0 +1,22 @@
+# belt-direction-mapping milestone
+date: Mon Jun 29 14:40:49 +08 2026
+branch: belt-direction-mapping
+---
+Schema: { belts: {A:front,B:left,C:right,D:back}, flights: {BA115:A, EK120:B, SQ318:C} }
+Belt D = back, intentionally UNASSIGNED (reserved for live hotswap test).
+
+## Automated verification
+unittest: 103 tests, OK
+
+## Offline proof (independent, orchestrator-run)
+BA115 -> ('A', 'front')
+EK120 -> ('B', 'left')
+SQ318 -> ('C', 'right')
+D direction -> back
+QR845 (unassigned) -> None
+spoken 'ba one one five' -> ('A', 'front')
+live hotswap add QR845->D -> ('D', 'back') without restart
+after restore QR845 -> None
+
+## Remaining (human-in-the-loop)
+Spoken test at robot: say flight numbers, confirm belt+direction TTS, hotswap belt D live.
