@@ -1,0 +1,8 @@
+# task-ext-2 live connect
+date: Mon Jun 29 13:59:35 +08 2026
+cmd: ./.venv/bin/python alpha_mini_connection_check.py
+---
+Find Device: name:Edu_EAA007UBT30000181 address:192.168.0.39 port:51476 type:_Edu_mini_channel_server._tcp.local. server:Android-2.local.
+connect begin
+connect success
+connection closed ok!
