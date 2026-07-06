@@ -4,17 +4,20 @@ Listens for speech via ObserveSpeechRecognise, parses utterances through
 speech_logic helpers, looks up belt letters and directions from a live
 FlightSchedule, and responds via StartPlayTTS.
 
-State machine
--------------
+State machine (continuous cycle)
+--------------------------------
 IDLE
-  hey mini <code>  -> speak confirmation prompt -> AWAITING_CONFIRMATION
-  anything else    -> ignored
+  wake word ("hello")            -> ask for the flight, go to AWAITING_CODE
+  wake word + code in one phrase -> announce belt, stay/return to IDLE
+  anything else                  -> ignored
 
-AWAITING_CONFIRMATION (pending_code is set)
-  yes              -> look up belt, speak result -> IDLE
-  no               -> speak cancellation -> IDLE
-  hey mini <code>  -> replace pending code, speak new confirmation
-  anything else    -> ignored, stay in AWAITING_CONFIRMATION
+AWAITING_CODE
+  flight code    -> announce belt (or not-found) -> back to IDLE
+  wake word again -> re-ask
+  anything else   -> ignored, keep listening for a code
+
+After every announcement the runner returns to IDLE and the cycle repeats.
+No yes/no confirmation step: fewer spoken turns survive noisy ASR better.
 
 SDK pattern (from mini_demo/test/demo_speech_recognize.py)
 -----------------------------------------------------------
@@ -37,6 +40,8 @@ import asyncio
 import enum
 import logging
 import os
+import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -58,7 +63,7 @@ except ImportError:
 
 from flight_data import FlightSchedule
 from speech_logic import (
-    classify_confirmation,
+    extract_bare_flight_code,
     extract_flight_code,
     has_wake_phrase,
 )
@@ -70,16 +75,42 @@ from speech_logic import (
 _ROBOT_SERIAL_SUFFIX: str = "30000181"
 _SEARCH_TIMEOUT_S: int = 10
 
+# Reconnect policy: the SDK stops the loop when the link drops. Reconnect with
+# a short backoff; a session lasting this long is "healthy" and resets the
+# fast-failure counter, which caps runaway immediate-drop loops.
+_RECONNECT_BACKOFF_S: float = 3.0
+_HEALTHY_SESSION_S: float = 30.0
+_MAX_FAST_FAILURES: int = 10
+
 # ---------------------------------------------------------------------------
 # Dialog strings
 # ---------------------------------------------------------------------------
 
-_CONFIRM_PROMPT: str = "Did you say flight {code}?"
+_ASK_CODE_PROMPT: str = "Which flight are you looking for?"
 _BELT_ANNOUNCE: str = "Flight {code} is at belt {belt}, to my {direction}. Let's go."
-_CANCEL_REPLY: str = "Okay, cancelled. Say hey mini followed by a flight code when ready."
 _NOT_FOUND_REPLY: str = "Sorry, I could not find that flight. Please check the board and try again."
+_RESET_REPLY: str = "Let's start over. Say hello when you're ready."
+
+# The robot's built-in assistant emits these, and its mic re-hears our own TTS.
+# Both must be ignored so the loop never acts on its own/robot's voice.
+_NATIVE_PROMPT_MARKERS: tuple[str, ...] = (
+    "didn't hear",
+    "did not hear",
+    "louder",
+    "i didn't",
+    "i did not",
+)
+_MAX_AWAIT_MISSES: int = 6
+_RECENT_SPOKEN_LIMIT: int = 6
 
 _ACTIVE_TTS_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _norm(text: str) -> str:
+    """Lowercase, drop punctuation, collapse whitespace - for echo comparison."""
+    lowered = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+    return re.sub(r"\s+", " ", lowered).strip()
+
 
 # ---------------------------------------------------------------------------
 # State machine
@@ -88,7 +119,7 @@ _ACTIVE_TTS_TASKS: set[asyncio.Task[Any]] = set()
 
 class _State(enum.Enum):
     IDLE = "idle"
-    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    AWAITING_CODE = "awaiting_code"
 
 
 @dataclass
@@ -96,15 +127,24 @@ class _RunnerState:
     """All mutable state for the guidance runner in one place."""
 
     state: _State = _State.IDLE
-    pending_code: Optional[str] = field(default=None)
+    await_misses: int = 0
+    recent_spoken: list[str] = field(default_factory=list)
 
     def reset(self) -> None:
         self.state = _State.IDLE
-        self.pending_code = None
+        self.await_misses = 0
 
-    def await_confirmation(self, code: str) -> None:
-        self.state = _State.AWAITING_CONFIRMATION
-        self.pending_code = code
+    def await_code(self) -> None:
+        self.state = _State.AWAITING_CODE
+        self.await_misses = 0
+
+    def note_spoken(self, normalised: str) -> None:
+        self.recent_spoken.append(normalised)
+        if len(self.recent_spoken) > _RECENT_SPOKEN_LIMIT:
+            self.recent_spoken.pop(0)
+
+    def is_own_echo(self, normalised: str) -> bool:
+        return normalised in self.recent_spoken
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +172,10 @@ def build_speech_handler(
         In tests captures spoken strings for assertion.
     """
 
+    def say(text: str) -> None:
+        runner_state.note_spoken(_norm(text))
+        speak(text)
+
     def handler(msg: Any) -> None:
         # Accept either a real SpeechRecogniseResponse (has .text) or a plain
         # string passed by tests.
@@ -144,12 +188,46 @@ def build_speech_handler(
         if os.environ.get("ALPHA_MINI_DEBUG_ASR") == "1":
             print(f"[ASR] heard={text!r} state={runner_state.state}", flush=True)
 
+        # Drop the robot's own TTS echoed back into the mic and its native
+        # assistant prompts, so the loop only reacts to the passenger.
+        if _is_ignorable(_norm(text), runner_state):
+            return
+
         if runner_state.state is _State.IDLE:
-            _handle_idle(text, runner_state, schedule, speak)
-        elif runner_state.state is _State.AWAITING_CONFIRMATION:
-            _handle_awaiting(text, runner_state, schedule, speak)
+            _handle_idle(text, runner_state, schedule, say)
+        elif runner_state.state is _State.AWAITING_CODE:
+            _handle_awaiting_code(text, runner_state, schedule, say)
 
     return handler
+
+
+def _is_ignorable(normalised: str, runner_state: _RunnerState) -> bool:
+    """True when the utterance is silence, our own TTS echo, or a native prompt."""
+    if not normalised:
+        return True
+    if runner_state.is_own_echo(normalised):
+        return True
+    return any(marker in normalised for marker in _NATIVE_PROMPT_MARKERS)
+
+
+def _announce_flight(
+    code: str,
+    runner_state: _RunnerState,
+    schedule: FlightSchedule,
+    speak: Callable[[str], None],
+) -> None:
+    """Look up the belt for *code*, speak the result, and cycle back to IDLE.
+
+    Consults the live schedule on every call so removed/updated codes take
+    effect without restarting the runner.
+    """
+    runner_state.reset()
+    result = schedule.lookup_belt_and_direction(code)
+    if result is not None:
+        belt, direction = result
+        speak(_BELT_ANNOUNCE.format(code=code, belt=belt, direction=direction))
+    else:
+        speak(_NOT_FOUND_REPLY)
 
 
 def _handle_idle(
@@ -161,48 +239,44 @@ def _handle_idle(
     if not has_wake_phrase(text):
         return
 
+    # If the code arrived with the wake word in one utterance, answer directly;
+    # otherwise ask for the flight and keep listening for it.
     code = extract_flight_code(text)
-    if code is None:
-        logger.debug("Wake phrase heard but no flight code extracted; ignoring.")
-        return
+    if code is not None:
+        _announce_flight(code, runner_state, schedule, speak)
+    else:
+        runner_state.await_code()
+        speak(_ASK_CODE_PROMPT)
 
-    runner_state.await_confirmation(code)
-    speak(_CONFIRM_PROMPT.format(code=code))
 
-
-def _handle_awaiting(
+def _handle_awaiting_code(
     text: str,
     runner_state: _RunnerState,
     schedule: FlightSchedule,
     speak: Callable[[str], None],
 ) -> None:
-    # A new wake phrase replaces the pending code without requiring confirmation.
+    # A fresh wake word re-drives the prompt (with or without a trailing code).
     if has_wake_phrase(text):
         code = extract_flight_code(text)
         if code is not None:
-            runner_state.await_confirmation(code)
-            speak(_CONFIRM_PROMPT.format(code=code))
-            return
-
-    confirmation = classify_confirmation(text)
-
-    if confirmation == "yes":
-        code = runner_state.pending_code
-        runner_state.reset()
-        # Consult the live schedule on every lookup so removed/updated codes
-        # take effect without restarting the runner.
-        result = schedule.lookup_belt_and_direction(code or "")
-        if result is not None:
-            belt, direction = result
-            speak(_BELT_ANNOUNCE.format(code=code or "", belt=belt, direction=direction))
+            _announce_flight(code, runner_state, schedule, speak)
         else:
-            speak(_NOT_FOUND_REPLY)
+            runner_state.await_code()
+            speak(_ASK_CODE_PROMPT)
+        return
 
-    elif confirmation == "no":
+    code = extract_bare_flight_code(text)
+    if code is not None:
+        _announce_flight(code, runner_state, schedule, speak)
+        return
+
+    # A non-code utterance that survived echo/native filtering counts as a miss.
+    # After enough misses, give up and return to IDLE so the loop always
+    # recovers instead of getting stuck waiting for a code that never comes.
+    runner_state.await_misses += 1
+    if runner_state.await_misses >= _MAX_AWAIT_MISSES:
         runner_state.reset()
-        speak(_CANCEL_REPLY)
-
-    # Any other utterance: stay in AWAITING_CONFIRMATION, say nothing.
+        speak(_RESET_REPLY)
 
 
 # ---------------------------------------------------------------------------
@@ -291,11 +365,45 @@ async def _disconnect_robot() -> None:
 
 
 def run(schedule_path: str = "flights.json") -> None:
-    """Connect to the robot and start the guidance loop.
+    """Connect and run the guidance loop, auto-reconnecting on a dropped link.
 
-    Blocks until the event loop is stopped (e.g. KeyboardInterrupt).
+    The SDK stops the event loop when the robot's websocket connection closes,
+    which surfaces here as RuntimeError("Event loop stopped before Future
+    completed"). Rather than crash, we reconnect with a short backoff so a
+    dropped connection (e.g. the robot's native assistant grabbing the mic)
+    does not kill the runner. A healthy session resets the failure counter;
+    repeated immediate drops eventually give up with a clear message.
     """
-    asyncio.run(_async_run(schedule_path))
+    consecutive_fast_failures = 0
+    while True:
+        start = time.monotonic()
+        try:
+            asyncio.run(_async_run(schedule_path))
+            return
+        except KeyboardInterrupt:
+            logger.info("Guidance runner stopped by user.")
+            print("\nStopped.")
+            return
+        except RuntimeError as exc:
+            if "Event loop stopped" not in str(exc):
+                raise
+
+        lasted = time.monotonic() - start
+        if lasted >= _HEALTHY_SESSION_S:
+            consecutive_fast_failures = 0
+        else:
+            consecutive_fast_failures += 1
+
+        if consecutive_fast_failures > _MAX_FAST_FAILURES:
+            logger.error("Robot connection kept dropping; giving up.")
+            print("Robot connection kept dropping. Restart the robot, then relaunch.")
+            return
+
+        print(
+            f"Connection dropped after {lasted:.0f}s; reconnecting in "
+            f"{_RECONNECT_BACKOFF_S:.0f}s..."
+        )
+        time.sleep(_RECONNECT_BACKOFF_S)
 
 
 async def _async_run(schedule_path: str) -> None:
@@ -314,8 +422,8 @@ async def _async_run(schedule_path: str) -> None:
     observe.start()
     await asyncio.sleep(0)
 
-    logger.info("Guidance runner started. Listening for 'hey mini <flight code>'.")
-    print("Guidance runner started. Say 'hey mini <flight code>' to begin.")
+    logger.info("Guidance runner started. Listening for the wake word 'hello'.")
+    print("Guidance runner started. Say 'hello' to begin.")
 
     try:
         await asyncio.Event().wait()
