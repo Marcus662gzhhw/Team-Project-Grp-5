@@ -291,5 +291,49 @@ class TestBestFlightMatch(unittest.TestCase):
         self.assertEqual(best_flight_match("tr 115", known), "TR115")
 
 
+# ---------------------------------------------------------------------------
+# Live-validated transcriptions (captured from the real Alpha Mini, user-confirmed)
+# ---------------------------------------------------------------------------
+
+
+class TestMatcherLiveTranscriptions(unittest.TestCase):
+    """Exact ASR strings the robot produced during live testing, with the belt
+    the matcher resolved them to. These are real-world regressions: if a future
+    change breaks one, the robot stops recognising a flight it handled live."""
+
+    KNOWN = ["BA115", "EK120", "SQ318", "QR845"]
+
+    def _check(self, text: str, expected: str) -> None:
+        self.assertEqual(best_flight_match(text, self.KNOWN), expected)
+
+    def test_ek120_clean(self):
+        self._check("EK 120.", "EK120")
+
+    def test_ek120_mangled_tk(self):
+        # "EK" heard as "TK"; digit 120 anchors it.
+        self._check("TK, 120.", "EK120")
+
+    def test_ek120_split_digit(self):
+        self._check("Ek12 0.", "EK120")
+
+    def test_ba115_dropped_digit(self):
+        # ASR dropped a digit ("15"); fuzzy fallback still resolves BA115.
+        self._check("Ba 15.", "BA115")
+
+    def test_ba115_clean(self):
+        self._check("Ba 115.", "BA115")
+
+    def test_sq318_mangled_number(self):
+        # "318" heard as "3485"; fuzzy fallback resolves SQ318.
+        self._check("SQ. 3485.", "SQ318")
+
+    def test_sq318_mangled_letters(self):
+        self._check("Ask you 318?", "SQ318")
+
+    def test_qr845_mangled_letters(self):
+        # "QR" heard as "You are"; digits 845 identify QR845.
+        self._check("You are 845.", "QR845")
+
+
 if __name__ == "__main__":
     unittest.main()
