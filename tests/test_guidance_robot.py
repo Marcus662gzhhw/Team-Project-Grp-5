@@ -1,20 +1,13 @@
-"""tests/test_guidance_robot.py - unittest suite for guidance_robot.py.
+"""tests/test_guidance_robot.py - unittest suite for the guidance cycle.
 
-Coverage targets
-----------------
-- State machine: IDLE -> AWAITING_CONFIRMATION -> IDLE (happy path)
-- State machine: IDLE -> AWAITING_CONFIRMATION -> IDLE (no / cancel path)
-- Unknown flight code produces NOT_FOUND_REPLY, not a crash
-- Noisy / malformed ASR text is handled gracefully
-- Stale state: schedule is consulted live on confirmation (removed code)
-- Wake phrase in AWAITING_CONFIRMATION replaces pending code
-- Non-confirmation utterance in AWAITING_CONFIRMATION is ignored
-- msg.text attribute protocol (real SpeechRecogniseResponse shape)
-- Plain-string protocol (test convenience)
+Covers the continuous wake -> ask -> code -> announce -> IDLE cycle (no yes/no
+confirmation), plus the live-robot hardening:
+- echo suppression (robot re-hears its own TTS)
+- native-assistant prompt suppression ("I didn't hear you", "please louder")
+- exit-back recovery (a stuck AWAITING_CODE returns to IDLE after enough misses)
+- multiple flights handled in sequence (the reported bug)
 
-All tests use stdlib unittest only. No pytest. No Alpha Mini SDK required.
-The FlightSchedule is backed by a real temp file so hot-reload coverage
-carries through without mocking the file layer.
+stdlib unittest only. No pytest. No Alpha Mini SDK required.
 """
 
 import json
@@ -22,20 +15,22 @@ import os
 import sys
 import tempfile
 import unittest
+from typing import Optional
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from guidance_robot import (
     _ACTIVE_TTS_TASKS,
-    _NOT_FOUND_REPLY,
+    _ASK_CODE_PROMPT,
     _BELT_ANNOUNCE,
-    _CANCEL_REPLY,
-    _CONFIRM_PROMPT,
+    _MAX_AWAIT_MISSES,
+    _NOT_FOUND_REPLY,
+    _RESET_REPLY,
     _RunnerState,
     _State,
-    build_speech_handler,
     _make_tts_speaker,
+    build_speech_handler,
 )
 from flight_data import FlightSchedule
 
@@ -44,32 +39,22 @@ from flight_data import FlightSchedule
 # Helpers
 # ---------------------------------------------------------------------------
 
+_DEFAULT_BELTS = {"A": "front", "B": "left", "C": "right", "D": "back"}
+
 
 class _FakeMsg:
-    """Mimics the .text attribute of SpeechRecogniseResponse."""
+    """Mimics the .text attribute of a real SpeechRecogniseResponse."""
 
     def __init__(self, text: str) -> None:
         self.text = text
 
 
-def _schedule_data(flights: dict[str, str]) -> dict[str, dict[str, str]]:
-    return {
-        "belts": {
-            "A": "front",
-            "B": "left",
-            "C": "right",
-            "D": "back",
-        },
-        "flights": flights,
-    }
-
-
-def _make_schedule(flights: dict[str, str]) -> tuple:
-    """Write schedule data to a temp JSON file; return (FlightSchedule, path)."""
+def _make_schedule(flights: dict, belts: Optional[dict] = None) -> tuple:
+    """Write a full-schema schedule to a temp file; return (FlightSchedule, path)."""
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(_schedule_data(flights), fh)
+        json.dump({"belts": belts or _DEFAULT_BELTS, "flights": flights}, fh)
     return FlightSchedule(path), path
 
 
@@ -78,17 +63,14 @@ def _bump_mtime(path: str) -> None:
     os.utime(path, ns=(current_ns + 2_000_000_000, current_ns + 2_000_000_000))
 
 
-# ---------------------------------------------------------------------------
-# State machine - happy path (wake -> confirm -> belt announcement)
-# ---------------------------------------------------------------------------
-
-
-class TestIdleToConfirmation(unittest.TestCase):
-    """IDLE state: wake phrase with known flight code moves to AWAITING_CONFIRMATION."""
+class _CycleTestCase(unittest.TestCase):
+    """Shared fixture: three active flights A/B/C, belt D unassigned."""
 
     def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": "A"})
-        self.spoken = []
+        self.schedule, self.path = _make_schedule(
+            {"BA115": "A", "EK120": "B", "SQ318": "C"}
+        )
+        self.spoken: list[str] = []
         self.state = _RunnerState()
         self.handler = build_speech_handler(
             self.state, self.schedule, self.spoken.append
@@ -97,360 +79,189 @@ class TestIdleToConfirmation(unittest.TestCase):
     def tearDown(self):
         os.unlink(self.path)
 
-    def test_wake_phrase_triggers_confirmation_prompt(self):
-        # Given: runner is IDLE
-        # When: "hey mini BA115" is heard
-        # Then: confirmation prompt is spoken and state transitions
-        self.handler("hey mini BA115")
 
-        self.assertEqual(self.state.state, _State.AWAITING_CONFIRMATION)
-        self.assertEqual(self.state.pending_code, "BA115")
-        self.assertEqual(len(self.spoken), 1)
-        self.assertIn("BA115", self.spoken[0])
+# ---------------------------------------------------------------------------
+# Wake -> ask
+# ---------------------------------------------------------------------------
 
-    def test_confirmation_prompt_uses_extracted_code(self):
-        # Given: runner is IDLE
-        # When: "hey mini EK202" is heard
-        # Then: spoken text contains "EK202"
-        self.schedule, self.path = _make_schedule({"EK202": "B"})
-        self.state = _RunnerState()
-        self.handler = build_speech_handler(
-            self.state, self.schedule, self.spoken.append
+
+class TestWakeToAsk(_CycleTestCase):
+    def test_hello_moves_to_awaiting_code_and_asks(self):
+        # Given IDLE; When "hello"; Then ask for the flight and await a code.
+        self.handler("hello")
+        self.assertEqual(self.state.state, _State.AWAITING_CODE)
+        self.assertEqual(self.spoken, [_ASK_CODE_PROMPT])
+
+    def test_hello_homophone_variant(self):
+        # Given IDLE; When ASR renders "hello" as "hallo."; Then still wakes.
+        self.handler("hallo.")
+        self.assertEqual(self.state.state, _State.AWAITING_CODE)
+
+
+# ---------------------------------------------------------------------------
+# Split utterance: wake and code arrive separately (real ASR behaviour)
+# ---------------------------------------------------------------------------
+
+
+class TestSplitUtteranceCycle(_CycleTestCase):
+    def test_hello_then_bare_code_announces_and_returns_to_idle(self):
+        # Given "hello" -> AWAITING_CODE; When "EK 120."; Then announce + IDLE.
+        self.handler("hello")
+        self.handler("EK 120.")
+        self.assertEqual(
+            self.spoken[-1],
+            _BELT_ANNOUNCE.format(code="EK120", belt="B", direction="left"),
         )
-        self.handler("hey mini EK202")
-        self.assertIn("EK202", self.spoken[0])
-
-    def test_yes_after_known_code_speaks_belt(self):
-        # Given: runner heard "hey mini BA115" and is AWAITING_CONFIRMATION
-        # When: "yes" is heard
-        # Then: belt announcement is spoken and state returns to IDLE
-        self.handler("hey mini BA115")
-        self.handler("yes")
-
         self.assertEqual(self.state.state, _State.IDLE)
-        self.assertIsNone(self.state.pending_code)
-        belt_lines = [s for s in self.spoken if "belt" in s.lower()]
-        self.assertEqual(len(belt_lines), 1)
-        self.assertIn("belt A", belt_lines[0])
-        self.assertIn("front", belt_lines[0])
-
-    def test_belt_announcement_format(self):
-        # Given/When: full confirmation flow for BA115 (belt A, front)
-        # Then: the announcement matches the expected template
-        self.handler("hey mini BA115")
-        self.handler("yes")
-        belt_msg = _BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front")
-        self.assertIn(belt_msg, self.spoken)
 
 
 # ---------------------------------------------------------------------------
-# State machine - cancel path
+# One-shot: wake + code in a single utterance
 # ---------------------------------------------------------------------------
 
 
-class TestCancelPath(unittest.TestCase):
-    """AWAITING_CONFIRMATION: 'no' cancels and returns to IDLE."""
-
-    def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": "A"})
-        self.spoken = []
-        self.state = _RunnerState()
-        self.handler = build_speech_handler(
-            self.state, self.schedule, self.spoken.append
+class TestOneShot(_CycleTestCase):
+    def test_hello_and_code_together_announces_directly(self):
+        self.handler("hello ba115.")
+        self.assertEqual(
+            self.spoken[-1],
+            _BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"),
         )
-
-    def tearDown(self):
-        os.unlink(self.path)
-
-    def test_no_cancels_and_returns_to_idle(self):
-        # Given: AWAITING_CONFIRMATION after "hey mini BA115"
-        # When: "no" is heard
-        # Then: cancel reply spoken, state is IDLE, pending_code is None
-        self.handler("hey mini BA115")
-        self.handler("no")
-
         self.assertEqual(self.state.state, _State.IDLE)
-        self.assertIsNone(self.state.pending_code)
-        self.assertIn(_CANCEL_REPLY, self.spoken)
-
-    def test_cancel_does_not_speak_belt(self):
-        # Given: AWAITING_CONFIRMATION
-        # When: "no" is heard
-        # Then: belt announcement is never spoken
-        self.handler("hey mini BA115")
-        self.handler("no")
-        belt_msgs = [s for s in self.spoken if "belt" in s.lower()]
-        self.assertEqual(belt_msgs, [])
 
 
 # ---------------------------------------------------------------------------
-# Unknown / removed flight codes
+# Unknown / bare-code-in-idle
 # ---------------------------------------------------------------------------
 
 
-class TestUnknownFlightCode(unittest.TestCase):
-    """Unknown code at confirmation time produces rejection, not a crash."""
-
-    def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": "A"})
-        self.spoken = []
-        self.state = _RunnerState()
-        self.handler = build_speech_handler(
-            self.state, self.schedule, self.spoken.append
-        )
-
-    def tearDown(self):
-        os.unlink(self.path)
-
-    def test_unknown_code_confirmation_speaks_not_found(self):
-        # Given: "hey mini XX999" is heard (XX999 not in schedule)
-        # When: "yes" is confirmed
-        # Then: not-found reply is spoken
-        self.handler("hey mini XX999")
-        self.handler("yes")
-
+class TestUnknownAndIdle(_CycleTestCase):
+    def test_unknown_code_says_not_found_and_returns_to_idle(self):
+        self.handler("hello")
+        self.handler("XX999.")
+        self.assertEqual(self.spoken[-1], _NOT_FOUND_REPLY)
         self.assertEqual(self.state.state, _State.IDLE)
-        self.assertIn(_NOT_FOUND_REPLY, self.spoken)
 
-    def test_unknown_code_does_not_crash(self):
-        # Given/When/Then: no exception raised for unknown code
-        try:
-            self.handler("hey mini ZZ000")
-            self.handler("yes")
-        except Exception as exc:
-            self.fail(f"Unexpected exception for unknown code: {exc}")
-
-    def test_removed_code_produces_rejection(self):
-        # Given: BA115 is in the schedule when wake phrase is heard
-        # When: schedule is updated to remove BA115 before confirmation
-        # Then: not-found reply is spoken (live lookup, not cached)
-        self.handler("hey mini BA115")
-
-        # Remove BA115 from the schedule before confirmation arrives.
-        with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump(_schedule_data({"EK202": "B"}), fh)
-        _bump_mtime(self.path)
-
-        self.handler("yes")
-
-        self.assertIn(_NOT_FOUND_REPLY, self.spoken)
-        belt_msgs = [s for s in self.spoken if "belt" in s.lower() and "Let's" in s]
-        self.assertEqual(belt_msgs, [])
+    def test_bare_code_in_idle_is_ignored(self):
+        # Without a wake word first, a bare code must NOT trigger anything.
+        self.handler("EK 120.")
+        self.assertEqual(self.spoken, [])
+        self.assertEqual(self.state.state, _State.IDLE)
 
 
 # ---------------------------------------------------------------------------
-# Stale state / live schedule lookup
+# Multiple flights in sequence (the reported bug)
 # ---------------------------------------------------------------------------
 
 
-class TestLiveScheduleLookup(unittest.TestCase):
-    """Belt number reflects the schedule at confirmation time, not wake time."""
+class TestMultipleFlightsInSequence(_CycleTestCase):
+    def test_three_flights_back_to_back(self):
+        self.handler("hello"); self.handler("BA115.")
+        self.handler("hello"); self.handler("EK120.")
+        self.handler("hello"); self.handler("SQ318.")
+        announced = [s for s in self.spoken if "belt" in s]
+        self.assertIn(_BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"), announced)
+        self.assertIn(_BELT_ANNOUNCE.format(code="EK120", belt="B", direction="left"), announced)
+        self.assertIn(_BELT_ANNOUNCE.format(code="SQ318", belt="C", direction="right"), announced)
+        self.assertEqual(self.state.state, _State.IDLE)
 
-    def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": "A"})
-        self.spoken = []
-        self.state = _RunnerState()
-        self.handler = build_speech_handler(
-            self.state, self.schedule, self.spoken.append
-        )
 
-    def tearDown(self):
-        os.unlink(self.path)
+# ---------------------------------------------------------------------------
+# Echo + native-prompt suppression
+# ---------------------------------------------------------------------------
 
-    def test_updated_belt_reflected_on_confirmation(self):
-        # Given: BA115 is at belt A/front when wake phrase is heard
-        # When: schedule updates BA115 to belt C/right before confirmation
-        # Then: belt C/right is announced
-        self.handler("hey mini BA115")
+
+class TestEchoAndNativeSuppression(_CycleTestCase):
+    def test_own_tts_echo_is_ignored(self):
+        # After we speak the ask-prompt, the robot re-hears it; it must be ignored.
+        self.handler("hello")
+        self.assertEqual(self.state.await_misses, 0)
+        self.handler(_ASK_CODE_PROMPT)  # our own voice echoed back
+        self.assertEqual(self.state.state, _State.AWAITING_CODE)
+        self.assertEqual(self.state.await_misses, 0)  # not counted as a miss
+
+    def test_belt_announcement_echo_ignored_in_idle(self):
+        self.handler("hello ba115.")
+        spoken_count = len(self.spoken)
+        # Robot re-hears its own announcement while IDLE.
+        self.handler(_BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"))
+        self.assertEqual(len(self.spoken), spoken_count)
+        self.assertEqual(self.state.state, _State.IDLE)
+
+    def test_native_assistant_prompt_ignored(self):
+        self.handler("hello")
+        self.handler("I didn't hear your voice, please louder.")
+        self.assertEqual(self.state.state, _State.AWAITING_CODE)
+        self.assertEqual(self.state.await_misses, 0)
+
+
+# ---------------------------------------------------------------------------
+# Exit-back recovery
+# ---------------------------------------------------------------------------
+
+
+class TestExitBackRecovery(_CycleTestCase):
+    def test_stuck_awaiting_code_recovers_to_idle(self):
+        self.handler("hello")
+        for _ in range(_MAX_AWAIT_MISSES):
+            self.handler("the blue one please")  # real speech, not a code
+        self.assertEqual(self.state.state, _State.IDLE)
+        self.assertEqual(self.spoken[-1], _RESET_REPLY)
+
+    def test_wake_word_redrives_prompt_and_resets_misses(self):
+        self.handler("hello")
+        self.handler("nonsense one")
+        self.assertEqual(self.state.await_misses, 1)
+        self.handler("hello")  # fresh wake resets the miss counter
+        self.assertEqual(self.state.await_misses, 0)
+        self.assertEqual(self.state.state, _State.AWAITING_CODE)
+
+
+# ---------------------------------------------------------------------------
+# Live schedule reload during a cycle
+# ---------------------------------------------------------------------------
+
+
+class TestLiveScheduleReload(_CycleTestCase):
+    def test_hotswap_new_flight_recognised_without_restart(self):
+        # Belt D starts unassigned; add QR845 -> D live, then it resolves.
+        self.handler("hello")
+        self.handler("QR845.")
+        self.assertEqual(self.spoken[-1], _NOT_FOUND_REPLY)
 
         with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump(_schedule_data({"BA115": "C"}), fh)
+            json.dump(
+                {"belts": _DEFAULT_BELTS,
+                 "flights": {"BA115": "A", "EK120": "B", "SQ318": "C", "QR845": "D"}},
+                fh,
+            )
         _bump_mtime(self.path)
 
-        self.handler("yes")
-
-        self.assertIn(_BELT_ANNOUNCE.format(code="BA115", belt="C", direction="right"), self.spoken)
-        self.assertNotIn(_BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"), self.spoken)
-
-
-# ---------------------------------------------------------------------------
-# Wake phrase in AWAITING_CONFIRMATION replaces pending code
-# ---------------------------------------------------------------------------
-
-
-class TestReplaceCodeWhileAwaiting(unittest.TestCase):
-    """Hearing a new wake phrase while awaiting replaces the pending code."""
-
-    def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": "A", "EK202": "B"})
-        self.spoken = []
-        self.state = _RunnerState()
-        self.handler = build_speech_handler(
-            self.state, self.schedule, self.spoken.append
+        self.handler("hello")
+        self.handler("QR845.")
+        self.assertEqual(
+            self.spoken[-1],
+            _BELT_ANNOUNCE.format(code="QR845", belt="D", direction="back"),
         )
 
-    def tearDown(self):
-        os.unlink(self.path)
-
-    def test_new_wake_phrase_replaces_pending_code(self):
-        # Given: runner is AWAITING_CONFIRMATION for BA115
-        # When: "hey mini EK202" is heard
-        # Then: pending code becomes EK202 and new prompt is spoken
-        self.handler("hey mini BA115")
-        self.handler("hey mini EK202")
-
-        self.assertEqual(self.state.pending_code, "EK202")
-        self.assertEqual(self.state.state, _State.AWAITING_CONFIRMATION)
-
-    def test_confirmation_after_replacement_uses_new_code(self):
-        # Given: code replaced from BA115 to EK202
-        # When: "yes" is heard
-        # Then: belt B/left (EK202's belt) is announced
-        self.handler("hey mini BA115")
-        self.handler("hey mini EK202")
-        self.handler("yes")
-
-        self.assertIn(_BELT_ANNOUNCE.format(code="EK202", belt="B", direction="left"), self.spoken)
-        self.assertNotIn(_BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"), self.spoken)
-
 
 # ---------------------------------------------------------------------------
-# Ignored utterances
+# msg.text protocol
 # ---------------------------------------------------------------------------
 
 
-class TestIgnoredUtterances(unittest.TestCase):
-    """Non-command utterances in either state produce no output and no state change."""
+class TestMsgTextProtocol(_CycleTestCase):
+    def test_object_with_text_attribute(self):
+        self.handler(_FakeMsg("hello"))
+        self.assertEqual(self.state.state, _State.AWAITING_CODE)
 
-    def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": "A"})
-        self.spoken = []
-        self.state = _RunnerState()
-        self.handler = build_speech_handler(
-            self.state, self.schedule, self.spoken.append
+    def test_full_flow_via_fake_msg(self):
+        self.handler(_FakeMsg("hello"))
+        self.handler(_FakeMsg("EK120."))
+        self.assertEqual(
+            self.spoken[-1],
+            _BELT_ANNOUNCE.format(code="EK120", belt="B", direction="left"),
         )
-
-    def tearDown(self):
-        os.unlink(self.path)
-
-    def test_idle_ignores_random_text(self):
-        # Given: IDLE state
-        # When: random utterance with no wake phrase
-        # Then: nothing spoken, state unchanged
-        self.handler("the weather is nice today")
-        self.assertEqual(self.spoken, [])
-        self.assertEqual(self.state.state, _State.IDLE)
-
-    def test_idle_ignores_empty_string(self):
-        self.handler("")
-        self.assertEqual(self.spoken, [])
-        self.assertEqual(self.state.state, _State.IDLE)
-
-    def test_awaiting_ignores_ambiguous_utterance(self):
-        # Given: AWAITING_CONFIRMATION for BA115
-        # When: "maybe" is heard (neither yes nor no)
-        # Then: nothing spoken, state unchanged
-        self.handler("hey mini BA115")
-        initial_spoken_count = len(self.spoken)
-        self.handler("maybe")
-        self.assertEqual(len(self.spoken), initial_spoken_count)
-        self.assertEqual(self.state.state, _State.AWAITING_CONFIRMATION)
-
-    def test_awaiting_ignores_wake_phrase_without_code(self):
-        # Given: AWAITING_CONFIRMATION
-        # When: "hey mini" with no code follows
-        # Then: state unchanged (no replacement, no response)
-        self.handler("hey mini BA115")
-        initial_spoken_count = len(self.spoken)
-        self.handler("hey mini")
-        self.assertEqual(len(self.spoken), initial_spoken_count)
-        self.assertEqual(self.state.pending_code, "BA115")
-
-
-# ---------------------------------------------------------------------------
-# msg.text protocol (SpeechRecogniseResponse-like object)
-# ---------------------------------------------------------------------------
-
-
-class TestMsgTextProtocol(unittest.TestCase):
-    """Handler correctly extracts .text from message objects."""
-
-    def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": "A"})
-        self.spoken = []
-        self.state = _RunnerState()
-        self.handler = build_speech_handler(
-            self.state, self.schedule, self.spoken.append
-        )
-
-    def tearDown(self):
-        os.unlink(self.path)
-
-    def test_object_with_text_attribute_is_processed(self):
-        # Given: a _FakeMsg object with text="hey mini BA115"
-        # When: handler is called with that object
-        # Then: confirmation prompt is spoken
-        self.handler(_FakeMsg("hey mini BA115"))
-        self.assertEqual(self.state.state, _State.AWAITING_CONFIRMATION)
-        self.assertEqual(len(self.spoken), 1)
-
-    def test_full_flow_via_fake_msg_objects(self):
-        # Given/When: full wake -> confirm flow using _FakeMsg objects
-        # Then: belt announcement is spoken
-        self.handler(_FakeMsg("hey mini BA115"))
-        self.handler(_FakeMsg("yes"))
-        self.assertIn(_BELT_ANNOUNCE.format(code="BA115", belt="A", direction="front"), self.spoken)
-
-
-# ---------------------------------------------------------------------------
-# Malformed / noisy ASR input
-# ---------------------------------------------------------------------------
-
-
-class TestMalformedInput(unittest.TestCase):
-    """ASR noise and partial wake phrases are handled without crashing."""
-
-    def setUp(self):
-        self.schedule, self.path = _make_schedule({"BA115": "A"})
-        self.spoken = []
-        self.state = _RunnerState()
-        self.handler = build_speech_handler(
-            self.state, self.schedule, self.spoken.append
-        )
-
-    def tearDown(self):
-        os.unlink(self.path)
-
-    def test_partial_wake_hey_only_is_ignored(self):
-        # Given: "hey BA115" - missing "mini"
-        # Then: no prompt, state stays IDLE
-        self.handler("hey BA115")
-        self.assertEqual(self.spoken, [])
-        self.assertEqual(self.state.state, _State.IDLE)
-
-    def test_spoken_digits_in_wake_phrase(self):
-        # Given: "hey mini BA one one five" (ASR renders digits as words)
-        # Then: extracts BA115, speaks confirmation
-        self.handler("hey mini BA one one five")
-        self.assertEqual(self.state.state, _State.AWAITING_CONFIRMATION)
-        self.assertEqual(self.state.pending_code, "BA115")
-
-    def test_noise_before_wake_phrase(self):
-        # Given: "um excuse me hey mini BA115"
-        # Then: still extracts BA115
-        self.handler("um excuse me hey mini BA115")
-        self.assertEqual(self.state.state, _State.AWAITING_CONFIRMATION)
-        self.assertIn("BA115", self.spoken[0])
-
-    def test_yes_with_extra_words_is_not_confirmation(self):
-        # Given: AWAITING_CONFIRMATION
-        # When: "yes please" (not a bare yes)
-        # Then: classify_confirmation returns None; state unchanged
-        self.handler("hey mini BA115")
-        spoken_before = len(self.spoken)
-        self.handler("yes please")
-        self.assertEqual(len(self.spoken), spoken_before)
-        self.assertEqual(self.state.state, _State.AWAITING_CONFIRMATION)
 
 
 # ---------------------------------------------------------------------------
@@ -459,25 +270,34 @@ class TestMalformedInput(unittest.TestCase):
 
 
 class TestRunnerState(unittest.TestCase):
-    """_RunnerState dataclass behaves correctly."""
-
     def test_initial_state_is_idle(self):
         s = _RunnerState()
         self.assertEqual(s.state, _State.IDLE)
-        self.assertIsNone(s.pending_code)
+        self.assertEqual(s.await_misses, 0)
 
-    def test_await_confirmation_sets_state_and_code(self):
+    def test_await_code_sets_state_and_clears_misses(self):
         s = _RunnerState()
-        s.await_confirmation("TR123")
-        self.assertEqual(s.state, _State.AWAITING_CONFIRMATION)
-        self.assertEqual(s.pending_code, "TR123")
+        s.await_misses = 3
+        s.await_code()
+        self.assertEqual(s.state, _State.AWAITING_CODE)
+        self.assertEqual(s.await_misses, 0)
 
     def test_reset_returns_to_idle(self):
         s = _RunnerState()
-        s.await_confirmation("TR123")
+        s.await_code()
         s.reset()
         self.assertEqual(s.state, _State.IDLE)
-        self.assertIsNone(s.pending_code)
+
+    def test_note_spoken_bounded_and_echo_detected(self):
+        s = _RunnerState()
+        s.note_spoken("which flight are you looking for")
+        self.assertTrue(s.is_own_echo("which flight are you looking for"))
+        self.assertFalse(s.is_own_echo("something else"))
+
+
+# ---------------------------------------------------------------------------
+# TTS task retention (unchanged behaviour)
+# ---------------------------------------------------------------------------
 
 
 class TestTtsTaskRetention(unittest.TestCase):
