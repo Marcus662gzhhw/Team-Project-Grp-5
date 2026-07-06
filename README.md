@@ -57,8 +57,9 @@ for the noisy ASR to fail; wake -> code -> announce is more reliable.
 ## LIVE TEST FINDINGS (real robot)
 
 ### Confirmed working
-- `hello` -> "Which flight?" -> `SQ318` -> "belt C, to my right" -> cycles back to IDLE.
-- Multiple flights handled in sequence (the cycle exits back correctly after each).
+- `hello` -> "Which flight?" -> flight code -> "belt X, to my <direction>" -> cycles back to IDLE.
+- **User-confirmed: the robot hears, confirms, and matches ALL flight codes
+  (BA115/EK120/SQ318) to the correct belt + direction, handling them in sequence.**
 
 ### Hardware learnings baked into the code
 1. **Programming mode kills speech recognition.** The robot must stay OUT of program
@@ -75,18 +76,19 @@ for the noisy ASR to fail; wake -> code -> announce is more reliable.
    suppresses its own recent TTS and native-assistant prompts ("I didn't hear",
    "louder") so the loop only reacts to the passenger.
 
-### KNOWN ISSUE — connection drops every ~10s (robot-side)
-The robot **cleanly closes** the websocket (`ConnectionClosedOK`) roughly every
-10 seconds. This is robot-side, not a code bug:
-- The runner **auto-reconnects** (see `run()`): on a drop it waits 3s and reconnects
-  instead of crashing. A healthy session resets the fast-failure counter.
-- A keepalive (periodic benign sensor read) was tried and did **not** prevent the
-  drops, so it was removed — the close is not a simple idle timeout.
-- `cmd=4, cmd no handlers` in the log is just an unmatched TTS response, not the cause.
-- Next steps to investigate (need robot access): Wi-Fi signal / proximity to router,
-  whether another app/session is connecting to the robot, and robot firmware settings.
-  The 10s window is enough for single flights via the reconnect, but sustained
-  multi-flight testing is choppy until this is resolved.
+### Connection drops — MITIGATED
+The robot sometimes cleanly closes the websocket (`ConnectionClosedOK`). Status:
+- **Main cause was a competing session:** the Alpha Mini phone app connected to the
+  robot at the same time. Only ONE controller may hold the robot (PC OR phone).
+  With the phone disconnected, sessions lasted minutes (a ~471s session observed)
+  instead of ~10s.
+- **Mitigation in code:** the runner **auto-reconnects** (see `run()`) — on a drop it
+  waits 3s and reconnects instead of crashing; a healthy session resets the
+  fast-failure counter; it gives up only after repeated immediate drops.
+- Occasional short drops can still occur, but they auto-recover, so end-to-end
+  flight guidance works. Not treated as a blocker.
+- A keepalive (periodic sensor read) was tried and did NOT help, so it was removed.
+- `cmd=4, cmd no handlers` in the log is just an unmatched TTS response, harmless.
 
 ### Debug aid
 `ALPHA_MINI_DEBUG_ASR=1` prints every raw transcription: `[ASR] heard='...' state=...`.
