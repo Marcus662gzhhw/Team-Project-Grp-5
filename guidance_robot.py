@@ -391,11 +391,19 @@ def run(schedule_path: str = "flights.json") -> None:
     does not kill the runner. A healthy session resets the failure counter;
     repeated immediate drops eventually give up with a clear message.
     """
+    # Build the schedule, conversation state, and TTS speaker ONCE and reuse
+    # them across reconnects. If the link drops mid-conversation (e.g. between
+    # "hello" and the flight code), preserving runner_state means the code is
+    # still accepted after reconnect instead of being lost to a fresh IDLE.
+    schedule = FlightSchedule(schedule_path)
+    runner_state = _RunnerState()
+    speak = _make_tts_speaker()
+
     consecutive_fast_failures = 0
     while True:
         start = time.monotonic()
         try:
-            asyncio.run(_async_run(schedule_path))
+            asyncio.run(_async_run(schedule, runner_state, speak))
             return
         except KeyboardInterrupt:
             logger.info("Guidance runner stopped by user.")
@@ -423,11 +431,11 @@ def run(schedule_path: str = "flights.json") -> None:
         time.sleep(_RECONNECT_BACKOFF_S)
 
 
-async def _async_run(schedule_path: str) -> None:
-    schedule = FlightSchedule(schedule_path)
-    runner_state = _RunnerState()
-    speak = _make_tts_speaker()
-
+async def _async_run(
+    schedule: FlightSchedule,
+    runner_state: _RunnerState,
+    speak: Callable[[str], None],
+) -> None:
     connected = await _connect_robot()
     if not connected:
         logger.error("Could not connect to robot; aborting guidance runner.")
