@@ -14,10 +14,11 @@ from typing import Optional
 # Constants
 # ---------------------------------------------------------------------------
 
-WAKE_PHRASE: str = "hey mini"
+WAKE_PHRASE: str = "hello"
 
-# Real ASR renders "hey mini" as "hey minnie", "hi mini", etc. Match all.
-_WAKE_VARIANTS: tuple[str, ...] = ("hey mini", "hey minnie", "hi mini", "hi minnie")
+# Real ASR renders the wake word with spelling variants. "hello" also avoids
+# colliding with the robot's native "hey mini" assistant wake word.
+_WAKE_VARIANTS: tuple[str, ...] = ("hello", "hallo", "hullo")
 
 # Strip everything that is not a word char or space (ASR adds "." and ",").
 _PUNCT_RE = re.compile(r"[^\w\s]")
@@ -38,8 +39,10 @@ _DIGIT_WORDS: dict[str, str] = {
     "nine": "9",
 }
 
-_AFFIRMATIVE: frozenset[str] = frozenset({"yes"})
-_NEGATIVE: frozenset[str] = frozenset({"no"})
+# A flight code looks like 1-3 airline letters + 1-4 digits (BA115, SQ318, QR845).
+_FLIGHT_CODE_RE = re.compile(r"^[A-Z]{1,3}\d{1,4}$")
+# Leading filler words the ASR may prepend before a bare code ("flight EK120").
+_CODE_FILLER: frozenset[str] = frozenset({"flight"})
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +119,36 @@ def extract_flight_code(text: str) -> Optional[str]:
     return "".join(normalised)
 
 
+def extract_bare_flight_code(text: str) -> Optional[str]:
+    """
+    Extract a flight code from an utterance that has NO wake phrase.
+
+    Used for the two-step flow: real ASR often splits "hey mini EK120" into
+    two events ("hey minnie" then "ek 120"). After the wake phrase is heard,
+    the next utterance is passed here.
+
+    Returns the normalised code ONLY if it looks like a flight code
+    (1-3 letters + 1-4 digits); otherwise None, so stray chatter is ignored.
+
+    Examples
+    --------
+    >>> extract_bare_flight_code("EK 120.")
+    'EK120'
+    >>> extract_bare_flight_code("flight sq318")
+    'SQ318'
+    >>> extract_bare_flight_code("okay that's that's")
+    None
+    """
+    cleaned = _strip_punct(text.strip().lower())
+    tokens = [t for t in cleaned.split() if t]
+    if tokens and tokens[0] in _CODE_FILLER:
+        tokens = tokens[1:]
+    if not tokens:
+        return None
+    candidate = "".join(_normalise_tokens(tokens))
+    return candidate if _FLIGHT_CODE_RE.match(candidate) else None
+
+
 def normalize_flight_code(raw: str) -> str:
     """
     Normalise an already-extracted flight-code string.
@@ -134,28 +167,3 @@ def normalize_flight_code(raw: str) -> str:
     tokens = [t for t in raw.split() if t]
     normalised = _normalise_tokens(tokens)
     return "".join(normalised)
-
-
-def classify_confirmation(text: str) -> Optional[str]:
-    """
-    Classify a short reply as 'yes', 'no', or None.
-
-    Matching is case-insensitive and ignores surrounding whitespace.
-    Returns None for anything that is neither a clear affirmative nor a
-    clear negative (e.g. "maybe", empty string, flight code text).
-
-    Examples
-    --------
-    >>> classify_confirmation("Yes")
-    'yes'
-    >>> classify_confirmation("NO")
-    'no'
-    >>> classify_confirmation("maybe")
-    None
-    """
-    normalised = _strip_punct(text.strip().lower()).strip()
-    if normalised in _AFFIRMATIVE:
-        return "yes"
-    if normalised in _NEGATIVE:
-        return "no"
-    return None
