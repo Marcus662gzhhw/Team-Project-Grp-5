@@ -21,6 +21,7 @@ from speech_logic import (
     extract_flight_code,
     extract_bare_flight_code,
     normalize_flight_code,
+    best_flight_match,
 )
 
 
@@ -236,6 +237,58 @@ class TestRealAsrTolerance(unittest.TestCase):
     def test_non_command_sentence(self):
         self.assertFalse(has_wake_phrase("the weather is nice"))
         self.assertIsNone(extract_flight_code("the weather is nice"))
+
+
+# ---------------------------------------------------------------------------
+# best_flight_match - closed-vocabulary matching against the known schedule
+# ---------------------------------------------------------------------------
+
+
+class TestBestFlightMatch(unittest.TestCase):
+    """Digit-anchored + fuzzy matching. The Alpha Mini mangles airline letters
+    but nails the flight-number digits, so we match against the known set."""
+
+    KNOWN = ["BA115", "EK120", "SQ318", "QR845"]
+
+    def test_exact_match(self):
+        self.assertEqual(best_flight_match("QR845", self.KNOWN), "QR845")
+
+    def test_digit_anchor_recovers_mangled_letters(self):
+        # "QR" heard as "You are" — the digits still identify the flight.
+        self.assertEqual(best_flight_match("You are 845.", self.KNOWN), "QR845")
+
+    def test_digit_anchor_sq318(self):
+        self.assertEqual(best_flight_match("Ask you 318?", self.KNOWN), "SQ318")
+
+    def test_digit_anchor_spaced(self):
+        self.assertEqual(best_flight_match("Ek12 0.", self.KNOWN), "EK120")
+
+    def test_spoken_digits(self):
+        self.assertEqual(best_flight_match("eight four five", self.KNOWN), "QR845")
+
+    def test_one_shot_with_wake_word(self):
+        self.assertEqual(best_flight_match("hello ba115.", self.KNOWN), "BA115")
+
+    def test_unknown_number_returns_none(self):
+        self.assertIsNone(best_flight_match("XX999", self.KNOWN))
+
+    def test_chatter_returns_none(self):
+        self.assertIsNone(best_flight_match("you know you want to be", self.KNOWN))
+
+    def test_unrelated_number_returns_none(self):
+        # A number that is not any flight's number must not match.
+        self.assertIsNone(best_flight_match("1,600.", self.KNOWN))
+
+    def test_empty_text_returns_none(self):
+        self.assertIsNone(best_flight_match("", self.KNOWN))
+
+    def test_empty_candidates_returns_none(self):
+        self.assertIsNone(best_flight_match("QR845", []))
+
+    def test_ambiguous_number_disambiguated_by_letters(self):
+        # Two flights share number 115; the letters pick the closer one.
+        known = ["BA115", "TR115"]
+        self.assertEqual(best_flight_match("tr 115", known), "TR115")
 
 
 if __name__ == "__main__":

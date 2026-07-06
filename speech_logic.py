@@ -7,8 +7,9 @@ All public functions are deterministic and side-effect-free.
 
 from __future__ import annotations
 
+import difflib
 import re
-from typing import Optional
+from typing import Iterable, Optional
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -167,3 +168,53 @@ def normalize_flight_code(raw: str) -> str:
     tokens = [t for t in raw.split() if t]
     normalised = _normalise_tokens(tokens)
     return "".join(normalised)
+
+
+def best_flight_match(text: str, candidates: Iterable[str]) -> Optional[str]:
+    """Pick the closest known flight code for a noisy ASR utterance.
+
+    The Alpha Mini transcribes the airline letters poorly ("QR" -> "you are")
+    but reliably captures the flight-number digits. The schedule is a small
+    known set, so we match against it instead of trusting the transcription:
+
+    1. Exact normalised match wins immediately.
+    2. Digit anchor: a digit run in the utterance that equals a known flight's
+       number selects that flight (unique -> return it).
+    3. Otherwise fall back to the closest fuzzy match above a threshold.
+
+    Returns the matched candidate (as supplied) or None.
+    """
+    known = list(candidates)
+    if not text or not known:
+        return None
+
+    norm = normalize_flight_code(text)
+    if norm in known:
+        return norm
+
+    utter_runs = set(re.findall(r"\d+", norm))
+
+    number_to_codes: dict[str, list[str]] = {}
+    for code in known:
+        match = re.search(r"\d+", code)
+        if match:
+            number_to_codes.setdefault(match.group(), []).append(code)
+
+    digit_matches: list[str] = []
+    for run in utter_runs:
+        for code in number_to_codes.get(run, []):
+            if code not in digit_matches:
+                digit_matches.append(code)
+
+    if len(digit_matches) == 1:
+        return digit_matches[0]
+    if len(digit_matches) > 1:
+        return max(
+            digit_matches,
+            key=lambda c: difflib.SequenceMatcher(None, norm, c).ratio(),
+        )
+
+    best = max(known, key=lambda c: difflib.SequenceMatcher(None, norm, c).ratio())
+    if difflib.SequenceMatcher(None, norm, best).ratio() >= 0.6:
+        return best
+    return None
