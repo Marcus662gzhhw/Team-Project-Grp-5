@@ -63,9 +63,9 @@ except ImportError:
 
 from flight_data import FlightSchedule
 from speech_logic import (
-    extract_bare_flight_code,
-    extract_flight_code,
+    best_flight_match,
     has_wake_phrase,
+    normalize_flight_code,
 )
 
 # ---------------------------------------------------------------------------
@@ -110,6 +110,15 @@ def _norm(text: str) -> str:
     """Lowercase, drop punctuation, collapse whitespace - for echo comparison."""
     lowered = re.sub(r"[^a-z0-9\s]", " ", text.lower())
     return re.sub(r"\s+", " ", lowered).strip()
+
+
+def _looks_like_flight_number(text: str) -> bool:
+    """True when the utterance has a flight-number-like run (2-4 digits).
+
+    Used to distinguish "said an unscheduled flight" (-> not-found reply) from
+    plain chatter (-> a miss). normalize_flight_code first maps spoken digits.
+    """
+    return re.search(r"\d{2,4}", normalize_flight_code(text)) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -239,11 +248,13 @@ def _handle_idle(
     if not has_wake_phrase(text):
         return
 
-    # If the code arrived with the wake word in one utterance, answer directly;
-    # otherwise ask for the flight and keep listening for it.
-    code = extract_flight_code(text)
-    if code is not None:
-        _announce_flight(code, runner_state, schedule, speak)
+    # If a flight arrived with the wake word in one utterance, answer directly;
+    # otherwise ask for the flight and keep listening for it. Matching is done
+    # against the known schedule (digit-anchored + fuzzy) so noisy ASR of the
+    # airline letters ("QR" -> "you are") still resolves via the flight number.
+    matched = best_flight_match(text, schedule.mapping.keys())
+    if matched is not None:
+        _announce_flight(matched, runner_state, schedule, speak)
     else:
         runner_state.await_code()
         speak(_ASK_CODE_PROMPT)
@@ -257,22 +268,28 @@ def _handle_awaiting_code(
 ) -> None:
     # A fresh wake word re-drives the prompt (with or without a trailing code).
     if has_wake_phrase(text):
-        code = extract_flight_code(text)
-        if code is not None:
-            _announce_flight(code, runner_state, schedule, speak)
+        matched = best_flight_match(text, schedule.mapping.keys())
+        if matched is not None:
+            _announce_flight(matched, runner_state, schedule, speak)
         else:
             runner_state.await_code()
             speak(_ASK_CODE_PROMPT)
         return
 
-    code = extract_bare_flight_code(text)
-    if code is not None:
-        _announce_flight(code, runner_state, schedule, speak)
+    matched = best_flight_match(text, schedule.mapping.keys())
+    if matched is not None:
+        _announce_flight(matched, runner_state, schedule, speak)
         return
 
-    # A non-code utterance that survived echo/native filtering counts as a miss.
-    # After enough misses, give up and return to IDLE so the loop always
-    # recovers instead of getting stuck waiting for a code that never comes.
+    # Heard a flight-number-like utterance that matches no scheduled flight:
+    # tell the passenger it is not found (informative), then return to IDLE.
+    if _looks_like_flight_number(text):
+        runner_state.reset()
+        speak(_NOT_FOUND_REPLY)
+        return
+
+    # Otherwise it was chatter/noise; count it as a miss so a stuck
+    # AWAITING_CODE always recovers to IDLE instead of hanging forever.
     runner_state.await_misses += 1
     if runner_state.await_misses >= _MAX_AWAIT_MISSES:
         runner_state.reset()
