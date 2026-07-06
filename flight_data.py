@@ -157,7 +157,12 @@ class FlightSchedule:
 
     @property
     def mapping(self) -> dict[str, str]:
-        """Read-only snapshot of the current in-memory mapping."""
+        """Read-only snapshot of the current in-memory mapping.
+
+        Triggers a reload first so callers that enumerate flights (e.g. the
+        matcher) see live edits, consistent with lookup().
+        """
+        self._try_reload()
         return dict(self._flight_to_belt)
 
     # ------------------------------------------------------------------
