@@ -1,0 +1,38 @@
+[ASR] heard='Ba 15.' state=_State.AWAITING_CODE
+[TTS] Flight BA115 is at belt A, to my front. Let's go.
+[ASR] heard='Hello.' state=_State.IDLE
+[TTS] Which flight are you looking for?
+[ASR] heard='Which flight are you?' state=_State.AWAITING_CODE
+[ASR] heard='QR 845.' state=_State.AWAITING_CODE
+[TTS] Flight QR845 is at belt D, to my back. Let's go.
+[ASR] heard='Hello.' state=_State.IDLE
+[TTS] Which flight are you looking for?
+[ASR] heard='Ba 115.' state=_State.AWAITING_CODE
+[TTS] Flight BA115 is at belt A, to my front. Let's go.
+[ASR] heard='Hello.' state=_State.IDLE
+[TTS] Which flight are you looking for?
+[ASR] heard='Which plant.' state=_State.AWAITING_CODE
+[ASR] heard='SQ. 3485.' state=_State.AWAITING_CODE
+[TTS] Flight SQ318 is at belt C, to my right. Let's go.
+[ASR] heard="Let's go. Hello." state=_State.IDLE
+[TTS] Which flight are you looking for?
+[ASR] heard='EK 120.' state=_State.AWAITING_CODE
+[TTS] Flight EK120 is at belt B, to my left. Let's go.
+[ASR] heard='Hello.' state=_State.IDLE
+[TTS] Which flight are you looking for?
+[ASR] heard='Hello.' state=_State.AWAITING_CODE
+[TTS] Which flight are you looking for?
+[ASR] heard='Hello.' state=_State.AWAITING_CODE
+[TTS] Which flight are you looking for?
+[ASR] heard='SQ. 3485.' state=_State.AWAITING_CODE
+[TTS] Flight SQ318 is at belt C, to my right. Let's go.
+[ASR] heard='Hello.' state=_State.IDLE
+[TTS] Which flight are you looking for?
+
+# Matcher live validation - USER CONFIRMED 'it works' Mon Jul  6 15:35:47 +08 2026
+Real robot transcription -> resolved flight (digit-anchored + fuzzy match):
+  'EK 120.'   -> EK120 (belt B, left)
+  'Ba 15.' / 'Ba 115.' -> BA115 (belt A, front)   [dropped-digit recovered by fuzzy]
+  'SQ. 3485.' -> SQ318 (belt C, right)             [mangled number recovered by fuzzy]
+  'You are 845.' -> QR845                          [mangled letters recovered by digits]
+  'QR 845.' before hotswap -> not found; after live edit -> belt D, back

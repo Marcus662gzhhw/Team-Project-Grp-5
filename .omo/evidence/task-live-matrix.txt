@@ -1,0 +1,7 @@
+Binary file /tmp/mini_live.log matches
+
+# Live matrix - USER CONFIRMED Mon Jul  6 14:32:12 +08 2026
+User reports: with current code, the Alpha Mini hears and confirms all
+the different flight numbers and matches them to the correct belt+direction.
+Wake word: 'hello'. Cycle: hello -> ask -> code -> announce -> back to idle.
+Flights: BA115->belt A (front), EK120->belt B (left), SQ318->belt C (right).
